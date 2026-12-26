@@ -1121,12 +1121,16 @@ def component_power_fragments(snapshot, width, other=None):
     return fragments
 
 
-def power_heading(snapshot, peak, width):
+def power_heading(snapshot, peak, width, system_peak=None):
     total = watts(snapshot.combined_watts)
     maximum = watts(peak).replace(" ", "")
-    candidates = (f"{total} CPU + GPU + ANE [Peak {maximum}]",
-                  f"{total.replace(' ', '')} CPU+GPU+ANE [Peak {maximum}]",
-                  f"{total.replace(' ', '')} [Peak {maximum}]")
+    system_maximum = watts(system_peak).replace(" ", "")
+    peaks = f"[Chip Peak {maximum}] [Peak {system_maximum}]"
+    candidates = [f"{total} {peaks}", f"{total.replace(' ', '')} {peaks}", peaks]
+    for precision in (1, 0):
+        chip = "N/A" if peak is None else f"{peak:.{precision}f}W"
+        system = "N/A" if system_peak is None else f"{system_peak:.{precision}f}W"
+        candidates.append(f"[Chip Peak {chip}] [Peak {system}]")
     return next((value for value in candidates if len(value) <= width), candidates[-1])
 
 
@@ -1457,8 +1461,12 @@ def screen(stdscr, sampler, args):
                 power_title = f"POWER {ceiling:g}W {scale_mode}"
             power = panel(ram_top, left + 2, right, power_title, 5, panel_height=ram_height)
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
-            headline = power_heading(snapshot, observed_peak, right - 4)
-            power(1, headline, True, tint=2)
+            system_peak = max((value for value in history["system_power"] if value is not None), default=None)
+            headline = power_heading(snapshot, observed_peak, right - 4, system_peak)
+            chip_heading, separator, system_heading = headline.partition(" [Peak ")
+            power(1, chip_heading, True, tint=2)
+            put(ram_top + 1, separator + system_heading, 0, True,
+                col=left + 4 + len(chip_heading), limit=right - 4 - len(chip_heading))
             colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4, breakdown["other"]), right - 4)
             colored_text(ram_top + 3, left + 4, system_power_fragments(snapshot, right - 4), right - 4)
             components = [(value, color) for name, value, color in breakdown["parts"]]
@@ -1533,7 +1541,7 @@ def screen(stdscr, sampler, args):
             notice = "; ".join(snapshot.errors) or sampler.error or snapshot.process_status
             if expanded:
                 put(height - 3, f" {notice}", 3 if snapshot.errors or sampler.error else 0)
-                put(height - 2, " Other = system - chip (when available); peak refers to chip power.")
+                put(height - 2, " Other = system - chip (when available); Chip Peak = chip, Peak = total system.")
             elif height - 2 > io_top + 3:
                 put(height - 2, f" {notice}" if snapshot.errors or sampler.error else
                     f" Enlarge to {first_process_row + 4} rows for processes. Power shows chip estimates.",

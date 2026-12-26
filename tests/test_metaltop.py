@@ -972,6 +972,10 @@ class DashboardTests(unittest.TestCase):
                     total = "".join(terminal.lines[14][total_col:width - 3])
                     self.assertIn("Chip", chip)
                     self.assertIn("Total", total)
+                    heading = "".join(terminal.lines[10][left + 2:])
+                    self.assertIn("[Chip Peak 8.00W]", heading)
+                    self.assertIn("[Peak N/A]" if system is None else "[Peak 100.00W]", heading)
+                    self.assertNotIn("CPU + GPU + ANE", heading)
                     if system is None:
                         self.assertIn("N/A", total)
                         self.assertNotIn("Other", "".join(terminal.lines[12][left + 2:]))
@@ -1062,6 +1066,7 @@ class DashboardTests(unittest.TestCase):
             power = app.power_heading(snapshot, 30, width)
             self.assertLessEqual(len(power), width)
             self.assertIn("[Peak", power)
+            self.assertIn("[Chip Peak", power)
             self.assertNotIn("Wh", power)
 
     def test_one_key_toggles_cpu_view_in_both_directions(self):
@@ -1221,6 +1226,10 @@ class DashboardTests(unittest.TestCase):
                 self.assertNotIn("Pressure NORMAL / Swp", output)
                 power_line = "".join(terminal.lines[10][left + 2:])
                 self.assertIn("[Peak ", power_line)
+                self.assertIn("[Chip Peak ", power_line)
+                self.assertNotIn("CPU + GPU + ANE", power_line)
+                self.assertTrue(any(row == 10 and text.startswith(" [Peak ") and attr & 0xFF00 == 0
+                                    for row, col, text, attr in terminal.calls))
                 self.assertNotIn("peak", "".join(terminal.lines[12]).lower())
                 expanded = height >= io_top + 12
                 for start, end in [(2, left - 2), (left + 4, width - 3)]:
