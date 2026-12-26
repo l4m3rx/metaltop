@@ -965,7 +965,10 @@ def rate(value):
 
 def clean(text):
     # Process names and command errors must not inject terminal control codes.
-    return "".join(char if char.isprintable() else "?" for char in str(text))
+    text = str(text)
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else "?" for char in text)
 
 
 def is_active(process):
@@ -1108,12 +1111,11 @@ def component_power_fragments(snapshot, width):
 
 
 def power_heading(snapshot, peak, width):
-    energy = "N/A" if snapshot.energy_wh is None else f"{snapshot.energy_wh:.3f}Wh"
     total = watts(snapshot.combined_watts)
     maximum = watts(peak).replace(" ", "")
-    candidates = (f"{total} CPU + GPU + ANE [Peak {maximum}] [Energy {energy}]",
-                  f"{total.replace(' ', '')} CPU+GPU+ANE [Peak {maximum}] E{energy}",
-                  f"{total.replace(' ', '')} [Peak {maximum}] E{energy}")
+    candidates = (f"{total} CPU + GPU + ANE [Peak {maximum}]",
+                  f"{total.replace(' ', '')} CPU+GPU+ANE [Peak {maximum}]",
+                  f"{total.replace(' ', '')} [Peak {maximum}]")
     return next((value for value in candidates if len(value) <= width), candidates[-1])
 
 
@@ -1253,6 +1255,7 @@ def screen(stdscr, sampler, args):
     show_tree = args.tree
     show_thermal = not args.no_thermal
     offset = 0
+    rows_snapshot, rows_key, cached_rows = None, None, []
     first_process_row = 26
     while True:
         height, width = stdscr.getmaxyx()
@@ -1291,16 +1294,31 @@ def screen(stdscr, sampler, args):
                 put(row, text, color, col=col, limit=remaining)
                 col += len(text)
 
+        def draw_cells(row, col, cells):
+            """Send adjacent cells with identical attributes in one curses call."""
+            glyphs, style = [], None
+            for glyph, color, bold, dim in cells:
+                next_style = (color, bold, dim)
+                if glyphs and next_style != style:
+                    put(row, "".join(glyphs), style[0], style[1], col=col, dim=style[2])
+                    col += len(glyphs)
+                    glyphs = []
+                glyphs.append(glyph)
+                style = next_style
+            if glyphs:
+                put(row, "".join(glyphs), style[0], style[1], col=col, dim=style[2])
+
         def meter(row, col, size, parts, value, total=100, gradient=None, suffix=None):
             cells, known = meter_cells(parts, size, total)
             put(row, "[", 7, col=col)
+            drawing = []
             for index, color in enumerate(cells):
                 filled = known and color != 7
                 if filled and gradient:
                     color = gradient((index + .5) / size * 100)
                 glyph = ("█" if unicode else "|") if filled else ("░" if unicode else ".")
-                put(row, glyph if known else "?", color, bold=filled,
-                    col=col + 1 + index, dim=not filled)
+                drawing.append((glyph if known else "?", color, filled, not filled))
+            draw_cells(row, col + 1, drawing)
             put(row, "]", 7, col=col + size + 1)
             put(row, suffix if suffix is not None else f" {percent(value):>6}", 8,
                 True, col=col + size + 2)
@@ -1309,12 +1327,14 @@ def screen(stdscr, sampler, args):
             put(row, label, 7, col=col)
             plot_width = max(1, size - len(label))
             values = fit_history(history[name], plot_width) if fill else list(history[name])[-plot_width:]
+            drawing = []
             for index, value in enumerate(values):
                 glyph = ("·" if unicode else ".") if fill and value is None else sparkline([value], 1, ceiling, unicode)
                 color = (tint if value is not None and tint is not None else
                          (gpu_color if name == "gpu" else load_color)(
                              None if value is None else value / max(ceiling, .001) * 100))
-                put(row, glyph, color, value is not None, col=col + len(label) + index, dim=value is None)
+                drawing.append((glyph, color, value is not None, value is None))
+            draw_cells(row, col + len(label), drawing)
 
         put(0, f" METALTOP  /  {sampler.collector.chip}", 1, True)
         snapshot = sampler.snapshot
@@ -1372,9 +1392,11 @@ def screen(stdscr, sampler, args):
                     row, col = 6 + index // core_columns, 2 + (index % core_columns) * cell_width
                     put(row, f"{core['core']:02d} ", 7, col=col)
                     cells, known = meter_cells([(core["cpu_user"], 2), (core["cpu_system"], 4)], max(1, cell_width - label_size - 5))
-                    for cell_index, color in enumerate(cells):
+                    drawing = []
+                    for color in cells:
                         glyph = ("█" if unicode else "|") if color != 7 else ("░" if unicode else ".")
-                        put(row, glyph if known else "?", color, col=col + label_size + cell_index, dim=color == 7)
+                        drawing.append((glyph if known else "?", color, False, color == 7))
+                    draw_cells(row, col + label_size, drawing)
                     value = "N/A" if core["cpu_percent"] is None else f"{core['cpu_percent']:.0f}%"
                     put(row, f"{value:>4} ", 8, col=col + cell_width - 5)
             else:
@@ -1475,7 +1497,11 @@ def screen(stdscr, sampler, args):
                 put(first_process_row - 2, f" PROCESSES  /  {sort}  /  {'active' if active_only else 'all'}  /  {'tree' if show_tree else 'flat'}  /  {args.filter or 'no filter'}", 1, True)
                 io_label, net_label = traffic_labels(snapshot)
                 put(first_process_row - 1, f"{'PID':>9} {'CPU%':>6} {io_label:>6} {net_label:>6} {'RSS GiB':>8} {'Foot GiB':>8}  COMMAND", 0, True)
-            rows = process_rows(snapshot, sort, active_only, args.filter, show_tree, unicode)
+            current_rows_key = (snapshot.timestamp, sort, active_only, args.filter, show_tree, unicode)
+            if rows_snapshot is not snapshot or rows_key != current_rows_key:
+                cached_rows = process_rows(snapshot, sort, active_only, args.filter, show_tree, unicode)
+                rows_snapshot, rows_key = snapshot, current_rows_key
+            rows = cached_rows
             count = max(0, height - first_process_row - 3) if expanded else 0
             offset = min(offset, max(0, len(rows) - count))
             for index, (process, prefix) in enumerate(rows[offset:offset + count], first_process_row):
@@ -1496,7 +1522,7 @@ def screen(stdscr, sampler, args):
             notice = "; ".join(snapshot.errors) or sampler.error or snapshot.process_status
             if expanded:
                 put(height - 3, f" {notice}", 3 if snapshot.errors or sampler.error else 0)
-                put(height - 2, " Other = system - chip (when available); peak + energy refer to chip power.")
+                put(height - 2, " Other = system - chip (when available); peak refers to chip power.")
             elif height - 2 > io_top + 3:
                 put(height - 2, f" {notice}" if snapshot.errors or sampler.error else
                     f" Enlarge to {first_process_row + 4} rows for processes. Power shows chip estimates.",

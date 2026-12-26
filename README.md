@@ -9,7 +9,7 @@ A colorful terminal monitor for Apple Silicon Macs, showing CPU, GPU, memory, sw
 ## Features
 
 - CPU utilization with total and per-core views; press `1` to switch.
-- Session average/peak CPU, GPU, and used RAM, plus estimated chip energy consumed in Wh.
+- Session average/peak CPU, GPU, and used RAM, plus estimated chip energy consumed in Wh in text/JSON output.
 - macOS thermal status with nominal, fair, serious, and critical indicators.
 - GPU activity, active frequency, and estimated power.
 - Unified memory usage, memory pressure, wired memory, cache, and compression.
@@ -133,7 +133,7 @@ The stacked bar shows CPU, GPU, and Neural Engine. When system and chip readings
 
 Two side-by-side histories on the same line below the bar show **Chip** power and **Total** system power over the latest 60 displayed samples, sharing the bar’s watt scale. Missing history is muted, and a missing current total shows N/A; chip power is never substituted for total-system history. Automatic scaling follows the displayed chip/system readings. `--max-power W` fixes the display range for both graphs and the bar, not a hardware power limit.
 
-The chip headline estimates CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. Session energy follows `[Peak …W]` as `[Energy …Wh]` (compact `E…Wh`). It integrates consecutive valid chip-power readings using monotonic elapsed time, beginning at the first power reading. Missing readings break the integration: unavailable intervals are excluded, not counted as zero. Energy is therefore an estimate over observed intervals, not a complete wall-energy measurement. JSON includes `energy_seconds` so coverage can be checked.
+The chip headline estimates CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. Session energy is available in text/JSON output. It integrates consecutive valid chip-power readings using monotonic elapsed time, beginning at the first power reading. Missing readings break the integration: unavailable intervals are excluded, not counted as zero. Energy is therefore an estimate over observed intervals, not a complete wall-energy measurement. JSON includes `energy_seconds` so coverage can be checked.
 
 **Process I/O and network:** percentages use capacity references, never a share of current aggregate traffic. Network capacity is detected from active, negotiated full-duplex Ethernet speeds when available. Disk maximum throughput is not guessed. Unknown capacity switches the corresponding process column to MiB/s (`IO M/s` or `NetM/s`). You can supply references explicitly:
 
@@ -158,6 +158,8 @@ python3 -m py_compile metaltop.py
 ```
 
 The tests cover parsing, capacity normalization, counter deltas, unavailable metrics, process trees and filtering, thermal state handling, session averages/peaks and energy integration, read-only SMC sensor formats and failure handling, power residuals, runtime sampler negotiation, keyboard toggles, and adaptive core layouts. Hardware-dependent behavior still needs checking on an Apple Silicon Mac. See [Checking readings on a Mac](docs/measurements.md#checking-readings-on-a-mac) for raw diagnostic commands.
+
+The renderer batches adjacent graph cells with matching colors and reuses process ordering until a new sample or selection change. Sampling and refresh intervals remain unchanged. To measure renderer CPU time and draw calls with a synthetic 1,000-process workload, run `python3 tools/benchmark_render.py`. This excludes native collection and terminal-emulator costs; `--module /path/to/metaltop.py` allows comparison with another version.
 
 The screenshot was captured from the running curses interface using:
 

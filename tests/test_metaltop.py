@@ -910,6 +910,11 @@ class DashboardTests(unittest.TestCase):
             for index, char in enumerate(text[:limit]):
                 self.lines[row][col + index] = char
 
+        def drawn_cells(self):
+            for row, col, text, attr in self.calls:
+                for index, char in enumerate(text):
+                    yield row, col + index, char, attr
+
 
     def test_system_power_row_and_compact_cpu_gpu_panels(self):
         for width in (76, 100, 144):
@@ -1003,9 +1008,33 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("└─ /usr/bin/python3", frames[3])
         self.assertIn("Thermal NOMINAL", frames[4])
         self.assertIn("Avg", frames[0])
-        self.assertIn("[Energy 0.000Wh]", frames[0])
+        self.assertNotIn("Wh", frames[0])
         self.assertNotIn("/ system-wide", frames[0])
         self.assertNotIn("/ all cores", frames[0])
+
+    def test_process_rows_are_reused_until_sample_or_selection_changes(self):
+        collector = app.DemoCollector()
+        first, second = collector.sample(), collector.sample()
+        second.processes = [app.Process(999, 50, app.GIB, "/new-process")]
+        sampler = SimpleNamespace(collector=collector, snapshot=first, error=None)
+        terminal = self.Terminal(36, 144)
+        keys = iter((-1, ord("m"), ord("c"), ord("f"), ord("i"), ord("n"),
+                     ord("t"), ord("a"), -1, -1, ord("q")))
+        frames = []
+        terminal.erase = lambda: setattr(terminal, "lines", [[" "] * terminal.width for _ in range(terminal.height)])
+        def getch():
+            key = next(keys)
+            if len(frames) == 10:
+                sampler.snapshot = second
+            return key
+        terminal.getch = getch
+        terminal.refresh = lambda: frames.append("\n".join("".join(line) for line in terminal.lines))
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False), \
+                patch.object(app, "process_rows", wraps=app.process_rows) as build_rows:
+            app.screen(terminal, sampler, app.arguments(["--demo"]))
+        self.assertEqual(build_rows.call_count, 8)
+        self.assertIn("/new-process", frames[-1])
+        self.assertNotIn("ollama", frames[-1])
 
     def test_panel_headings_keep_session_values_at_supported_widths(self):
         snapshot = app.SessionStats().update(app.Snapshot(cpu_percent=100, gpu_percent=100,
@@ -1024,7 +1053,8 @@ class DashboardTests(unittest.TestCase):
             self.assertNotIn("USED", memory)
             power = app.power_heading(snapshot, 30, width)
             self.assertLessEqual(len(power), width)
-            self.assertLess(power.index("[Peak"), power.index("0.000Wh"))
+            self.assertIn("[Peak", power)
+            self.assertNotIn("Wh", power)
 
     def test_one_key_toggles_cpu_view_in_both_directions(self):
         collector = app.DemoCollector(per_core=True)
@@ -1149,13 +1179,13 @@ class DashboardTests(unittest.TestCase):
                               "Pressure NORMAL", "DISK I/O", "NET I/O", "Read", "Write", "Recv", "Send"):
                     self.assertIn(label, output)
                 left = (width - 3) // 2
-                cpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                cpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.drawn_cells()
                               if row == 5 and 3 <= col < left - 11 and text == "█"}
-                gpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                gpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.drawn_cells()
                               if row == 5 and col > left + 4 and text == "█"}
                 self.assertEqual(cpu_colors, {2 << 8, 4 << 8})
                 self.assertEqual(gpu_colors, {2 << 8, 4 << 8})
-                gpu_history_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                gpu_history_colors = {attr & 0xFF00 for row, col, text, attr in terminal.drawn_cells()
                                       if row == 7 and col >= left + 10 and text in "▁▂▃▄▅▆▇█"}
                 self.assertEqual(gpu_history_colors, {4 << 8})
                 detail_lines = app.memory_details(sampler.snapshot, left - 4)
@@ -1164,7 +1194,7 @@ class DashboardTests(unittest.TestCase):
                 swap_line = "".join(terminal.lines[swap_row][:left])
                 self.assertIn("Swap", swap_line)
                 self.assertIn(swap_label, swap_line)
-                swap_cells = [text for row, col, text, attr in terminal.calls
+                swap_cells = [text for row, col, text, attr in terminal.drawn_cells()
                               if row == swap_row and 8 <= col < 8 + expected_width and text in ("█", "░", "?")]
                 self.assertEqual(len(swap_cells), expected_width)
                 filled = round(expected_width * swap_used / swap_total) if swap_total else 0
@@ -1186,21 +1216,21 @@ class DashboardTests(unittest.TestCase):
                 self.assertNotIn("peak", "".join(terminal.lines[12]).lower())
                 expanded = height >= io_top + 12
                 for start, end in [(2, left - 2), (left + 4, width - 3)]:
-                    colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                    colors = {attr & 0xFF00 for row, col, text, attr in terminal.drawn_cells()
                               if row == io_top + 2 and start <= col < end and text in "▁▂▃▄▅▆▇█"}
                     self.assertEqual(colors, {2 << 8} if expanded else {2 << 8, 4 << 8})
                     if expanded:
-                        colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                        colors = {attr & 0xFF00 for row, col, text, attr in terminal.drawn_cells()
                                   if row == io_top + 3 and start <= col < end and text in "▁▂▃▄▅▆▇█"}
                         self.assertEqual(colors, {4 << 8})
-                        graph_columns = [min(col for row, col, text, attr in terminal.calls
+                        graph_columns = [min(col for row, col, text, attr in terminal.drawn_cells()
                                              if row == graph_row and start <= col < end and text in "▁▂▃▄▅▆▇█")
                                          for graph_row in (io_top + 2, io_top + 3)]
                         self.assertEqual(graph_columns[0], graph_columns[1])
                     # Even a single sample draws the whole plot, with muted
                     # placeholders at the start and the newest sample at its end.
                     for graph_row in ((io_top + 2, io_top + 3) if expanded else (io_top + 2,)):
-                        trace_columns = {col for row, col, text, attr in terminal.calls
+                        trace_columns = {col for row, col, text, attr in terminal.drawn_cells()
                                          if row == graph_row and start <= col < end and text in "·▁▂▃▄▅▆▇█"}
                         self.assertIn(end - 1, trace_columns)
                         self.assertGreater(len(trace_columns), 1)
