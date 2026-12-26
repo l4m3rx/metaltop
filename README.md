@@ -14,7 +14,7 @@ A colorful terminal monitor for Apple Silicon Macs, showing CPU, GPU, memory, sw
 - Swap usage and transfer rates, with graph length scaled to physical RAM.
 - Estimated CPU + GPU + Neural Engine power, recent peak, and an adaptive watt scale.
 - Separate read/write and receive/send histories for disk and network traffic.
-- Process CPU, GPU, RSS, memory footprint, disk, and network columns, with sorting and an active-only filter.
+- Process CPU, RSS, memory footprint, disk, and network columns, with sorting and an active-only filter.
 - Plain-text snapshots, newline-delimited JSON, and a demo mode that works on Linux too.
 
 Python's standard library and built-in macOS commands are all you need. No pip dependencies, background services, or installation scripts. The interface supports 256 colors, basic colors, monochrome, and an ASCII fallback.
@@ -23,7 +23,7 @@ Python's standard library and built-in macOS commands are all you need. No pip d
 
 - An Apple Silicon Mac with **native arm64 Python 3.9+** and curses support.
 - A terminal at least **76 columns × 24 rows**; **120 × 36** or larger is recommended for the process table and longer labels.
-- Sudo authorization for GPU, power, and per-process GPU/I/O/network sampling.
+- Sudo authorization for GPU, power, and per-process I/O/network sampling.
 
 Live monitoring targets Apple Silicon macOS. Command output and available measurements vary by macOS version. Missing readings show `N/A`, never a fabricated zero. Live readings still need validation on the target Mac mini M2; local tests and the screenshot use simulated or fixture data.
 
@@ -71,7 +71,6 @@ To preview the interface on macOS or Linux without accessing hardware:
 | `m` | Sort by resident memory (RSS) |
 | `f` | Sort by memory footprint |
 | `c` | Sort by CPU usage |
-| `g` | Sort by GPU usage |
 | `i` | Sort by disk I/O activity |
 | `n` | Sort by network activity |
 | `a` | Toggle active processes only |
@@ -105,7 +104,7 @@ An active process has nonzero reported CPU, GPU, disk, or network activity and i
 ./metaltop --help
 ```
 
-`--interval` accepts 0.5–60 seconds. `--sort memory|footprint|cpu|gpu|io|net`, `--filter`, and `--active-only` also apply to JSON process rows. `--limit` controls plain-text process rows; JSON includes every matching process. JSON sizes are bytes and rates are bytes/second; unavailable values are `null`.
+`--interval` accepts 0.5–60 seconds. `--sort memory|footprint|cpu|io|net`, `--filter`, and `--active-only` also apply to JSON process rows. `--limit` controls plain-text process rows; JSON includes every matching process. JSON sizes are bytes and rates are bytes/second; unavailable values are `null`.
 
 ## Reading the display
 

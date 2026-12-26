@@ -725,7 +725,7 @@ def selected_processes(snapshot, sort, active_only, query):
     processes = [p for p in snapshot.processes
                  if (not active_only or is_active(p))
                  and (not query or query.casefold() in p.command.casefold())]
-    attribute = {"memory": "rss", "footprint": "footprint", "cpu": "cpu", "gpu": "gpu_percent", "io": "io_percent", "net": "net_percent"}[sort]
+    attribute = {"memory": "rss", "footprint": "footprint", "cpu": "cpu", "io": "io_percent", "net": "net_percent"}[sort]
     def value(process):
         if sort in ("io", "net"):
             capacity = snapshot.disk_capacity_rate if sort == "io" else snapshot.network_capacity_rate
@@ -1066,7 +1066,7 @@ def screen(stdscr, sampler, args):
             if expanded:
                 put(first_process_row - 2, f" PROCESSES  /  {sort}  /  {'active' if active_only else 'all'}  /  {args.filter or 'no filter'}", 1, True)
                 io_label, net_label = traffic_labels(snapshot)
-                put(first_process_row - 1, f"{'PID':>9} {'CPU%':>6} {'GPU%':>6} {io_label:>6} {net_label:>6} {'RSS GiB':>8} {'Foot GiB':>8}  COMMAND", 0, True)
+                put(first_process_row - 1, f"{'PID':>9} {'CPU%':>6} {io_label:>6} {net_label:>6} {'RSS GiB':>8} {'Foot GiB':>8}  COMMAND", 0, True)
             rows = selected_processes(snapshot, sort, active_only, args.filter)
             count = max(0, height - first_process_row - 3) if expanded else 0
             offset = min(offset, max(0, len(rows) - count))
@@ -1074,16 +1074,15 @@ def screen(stdscr, sampler, args):
                 marker = "*" if is_active(process) else " "
                 put(index, f" {marker}{process.pid:7d}", 7)
                 put(index, f"{process.cpu:6.1f}", load_color(process.cpu), col=10)
-                for col, value in ((17, process.gpu_percent),
-                                   (24, process_traffic(process, "io", snapshot.disk_capacity_rate)),
-                                   (31, process_traffic(process, "net", snapshot.network_capacity_rate))):
-                    capacity = snapshot.disk_capacity_rate if col == 24 else snapshot.network_capacity_rate
-                    color = gpu_color(value) if col == 17 else load_color(value) if capacity is not None else 2
+                for col, value in ((17, process_traffic(process, "io", snapshot.disk_capacity_rate)),
+                                   (24, process_traffic(process, "net", snapshot.network_capacity_rate))):
+                    capacity = snapshot.disk_capacity_rate if col == 17 else snapshot.network_capacity_rate
+                    color = load_color(value) if capacity is not None else 2
                     put(index, f"{'N/A' if value is None else f'{value:.1f}':>6}", color, col=col)
-                put(index, f"{process.rss / GIB:8.2f}", 1, col=38)
+                put(index, f"{process.rss / GIB:8.2f}", 1, col=31)
                 footprint = "N/A" if process.footprint is None else f"{process.footprint / GIB:.2f}"
-                put(index, f"{footprint:>8}", 5, col=47)
-                put(index, process.command, 8 if marker == "*" else 0, col=57)
+                put(index, f"{footprint:>8}", 5, col=40)
+                put(index, process.command, 8 if marker == "*" else 0, col=50)
             if not rows and expanded:
                 put(first_process_row, " No matching processes")
             notice = "; ".join(snapshot.errors) or sampler.error or snapshot.process_status
@@ -1094,13 +1093,13 @@ def screen(stdscr, sampler, args):
                 put(height - 2, f" {notice}" if snapshot.errors or sampler.error else
                     f" Enlarge to {first_process_row + 4} rows for processes. Power shows chip estimates.",
                     3 if snapshot.errors or sampler.error else 7)
-        put(height - 1, " q quit | 1 CPU cores | m RSS f foot c CPU g GPU i IO n Net | a active | arrows", 1)
+        put(height - 1, " q quit | 1 CPU cores | m RSS f foot c CPU i IO n Net | a active | arrows", 1)
         stdscr.refresh()
         key = stdscr.getch()
         if key in (ord("q"), ord("Q"), 27):
             return
-        if key in (ord("m"), ord("f"), ord("c"), ord("g"), ord("i"), ord("n")):
-            sort, offset = {ord("m"): "memory", ord("f"): "footprint", ord("c"): "cpu", ord("g"): "gpu", ord("i"): "io", ord("n"): "net"}[key], 0
+        if key in (ord("m"), ord("f"), ord("c"), ord("i"), ord("n")):
+            sort, offset = {ord("m"): "memory", ord("f"): "footprint", ord("c"): "cpu", ord("i"): "io", ord("n"): "net"}[key], 0
         elif key == ord("1"):
             show_per_core, offset = not show_per_core, 0
         elif key == ord("a"):
@@ -1135,11 +1134,11 @@ def print_snapshot(snapshot, args):
         for core in snapshot.cpu_cores:
             print(f"CPU {core['core']:02d} {bar(core['cpu_percent'])}")
     io_label, net_label = traffic_labels(snapshot)
-    print(f"    PID    CPU%   GPU% {io_label:>6} {net_label:>6}   RSS GiB  Foot GiB  COMMAND (* active)")
+    print(f"    PID    CPU% {io_label:>6} {net_label:>6}   RSS GiB  Foot GiB  COMMAND (* active)")
     for process in selected_processes(snapshot, args.sort, args.active_only, args.filter)[:args.limit]:
         marker = "*" if is_active(process) else " "
         columns = " ".join(f"{'N/A' if value is None else f'{value:.1f}':>6}"
-                           for value in (process.gpu_percent, process_traffic(process, "io", snapshot.disk_capacity_rate),
+                           for value in (process_traffic(process, "io", snapshot.disk_capacity_rate),
                                          process_traffic(process, "net", snapshot.network_capacity_rate)))
         footprint = "N/A" if process.footprint is None else f"{process.footprint / GIB:.2f}"
         print(clean(f"{marker}{process.pid:7d} {process.cpu:7.1f} {columns} {process.rss / GIB:9.2f} {footprint:>9}  {process.command}"))
@@ -1162,7 +1161,7 @@ def arguments(argv=None):
     parser.add_argument("--per-core", action="store_true", help="show individual CPU core meters")
     parser.add_argument("--filter", default="", help="case-insensitive substring of executable path")
     parser.add_argument("--interface", default="", help="network interface to monitor (default: all en* Ethernet/Wi-Fi)")
-    parser.add_argument("--sort", choices=("memory", "footprint", "cpu", "gpu", "io", "net"), default="memory")
+    parser.add_argument("--sort", choices=("memory", "footprint", "cpu", "io", "net"), default="memory")
     parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
     parser.add_argument("--json", action="store_true", help="emit newline-delimited JSON instead of the TUI")
     parser.add_argument("--limit", type=int, default=15, help="process rows in --once text mode")

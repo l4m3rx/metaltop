@@ -81,7 +81,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(processes[0].gpu_percent, 25)
         self.assertEqual(processes[1].net_percent, 50)
         self.assertIsNone(processes[2].io_percent)
-        self.assertEqual(app.selected_processes(app.Snapshot(processes=processes), "gpu", False, "")[0].pid, 234)
+        self.assertEqual(app.selected_processes(app.Snapshot(processes=processes), "io", False, "")[0].pid, 234)
 
     def test_task_pid_alias_missing_gpu_and_reused_pid(self):
         text = task_output([{"Name": "ollama", "PID": "123", "Bytes Read": "N/A", "Bytes (In/Out)": "0 0"}],
@@ -767,9 +767,10 @@ class DashboardTests(unittest.TestCase):
                                          for graph_row in (io_top + 2, io_top + 3)]
                         self.assertEqual(graph_columns[0], graph_columns[1])
                 if expanded:
-                    for label in ("GPU%", "IO M/s", "Net%", "Foot GiB"):
+                    self.assertNotIn("GPU%", output)
+                    for label in ("IO M/s", "Net%", "Foot GiB"):
                         self.assertIn(label, output)
-                    self.assertEqual("".join(terminal.lines[io_top + 8][47:55]).strip(), "N/A")
+                    self.assertEqual("".join(terminal.lines[io_top + 8][40:48]).strip(), "N/A")
 
 
 if __name__ == "__main__":
