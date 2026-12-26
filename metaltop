@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+"""Launch metaltop from its source directory."""
+from metaltop import main
+
+raise SystemExit(main())

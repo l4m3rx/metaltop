@@ -1,0 +1,776 @@
+import contextlib
+import io
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import metaltop as app
+
+
+# Representative command output, deliberately using 16 KiB pages (M2).
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                 100.
+Pages active:                               300.
+Pages inactive:                             200.
+Pages speculative:                           20.
+Pages wired down:                           150.
+Pages purgeable:                             10.
+File-backed pages:                          120.
+Anonymous pages:                            400.
+Pages stored in compressor:                1000.
+Pages occupied by compressor:                80.
+Swapins:                                     12.
+Swapouts:                                    34.
+"""
+
+GPU = """*** Sampled system activity (Sat Dec 26 10:00:00 2026 +0200) (1000.00ms elapsed) ***
+GPU HW active frequency: 1128 MHz
+GPU HW active residency:  81.25% (396 MHz: 0% 1128 MHz: 81%)
+GPU SW requested state: (P1 : 100%)
+GPU Power: 4567 mW
+"""
+
+POWER = """CPU Power: 2500 mW
+ANE Power: 125 mW
+Combined Power (CPU + GPU + ANE): 7192 mW
+"""
+
+
+def task_output(rows, pid_label="ID", include_gpu=True):
+    columns = [("Name", 36), (pid_label, 7), ("CPU ms/s", 12), ("User%", 8),
+               ("Deadlines (<2 ms, 2-5 ms)", 27), ("Wakeups (Intr, Pkg idle)", 27)]
+    if include_gpu:
+        columns.append(("GPU ms/s", 12))
+    columns += [("Bytes Read", 14), ("Bytes Written", 15), ("Pageins", 10),
+                ("Packets (In/Out)", 22), ("Bytes (In/Out)", 22)]
+    header = "".join(f"{name:<{width}}" for name, width in columns)
+    lines = ["*** Sampled system activity (1000.00ms elapsed) ***", "*** Running tasks ***", header]
+    for row in rows:
+        lines.append("".join(f"{row.get(name, '0'):<{width}}" for name, width in columns))
+    return "\n".join(lines) + "\n*** GPU usage ***\n"
+
+
+TASKS = task_output([
+    {"Name": "ollama", "ID": "123", "GPU ms/s": "250.00", "Bytes Read": "100", "Bytes Written": "300", "Bytes (In/Out)": "10 30"},
+    {"Name": "LM Studio", "ID": "234", "GPU ms/s": "500.00", "Bytes Read": "0", "Bytes Written": "600", "Bytes (In/Out)": "60 100"},
+])
+
+
+class ParserTests(unittest.TestCase):
+    def test_active_filter_includes_activity_from_any_reported_resource(self):
+        rows = [app.Process(1, 0, app.GIB, "/bin/idle"),
+                app.Process(2, .1, 0, "/bin/cpu"),
+                app.Process(3, 0, 0, "/bin/gpu", gpu_percent=1),
+                app.Process(4, 0, 0, "/bin/io", io_percent=1),
+                app.Process(5, 0, 0, "/bin/net", net_percent=1)]
+        snapshot = app.Snapshot(processes=rows)
+        self.assertEqual({p.pid for p in app.selected_processes(snapshot, "memory", True, "")}, {2, 3, 4, 5})
+        self.assertEqual(len(app.selected_processes(snapshot, "memory", False, "")), 5)
+        rows[1].footprint = 2 * app.GIB
+        self.assertEqual(app.selected_processes(snapshot, "footprint", False, "")[0].pid, 2)
+    def test_task_columns_provide_gpu_time_and_capacity_percentages(self):
+        metrics = app.parse_task_metrics(TASKS, disk_capacity=2000, net_capacity=200)
+        self.assertEqual(metrics[123]["gpu_percent"], 25)
+        self.assertEqual(metrics[123]["io_percent"], 20)
+        self.assertEqual(metrics[234]["net_percent"], 50)
+        processes = [app.Process(123, 10, 1024, "/usr/local/bin/ollama"),
+                     app.Process(234, 20, 1024, "/Applications/LM Studio"),
+                     app.Process(999, 0, 0, "/bin/zsh")]
+        app.attach_task_metrics(processes, metrics)
+        self.assertEqual(processes[0].gpu_percent, 25)
+        self.assertEqual(processes[1].net_percent, 50)
+        self.assertIsNone(processes[2].io_percent)
+        self.assertEqual(app.selected_processes(app.Snapshot(processes=processes), "gpu", False, "")[0].pid, 234)
+
+    def test_task_pid_alias_missing_gpu_and_reused_pid(self):
+        text = task_output([{"Name": "ollama", "PID": "123", "Bytes Read": "N/A", "Bytes (In/Out)": "0 0"}],
+                           pid_label="PID", include_gpu=False)
+        metrics = app.parse_task_metrics(text)
+        self.assertIsNone(metrics[123]["gpu_percent"])
+        self.assertIsNone(metrics[123]["io_percent"])
+        self.assertIsNone(metrics[123]["net_percent"])
+        self.assertEqual(metrics[123]["net_receive_rate"], 0)
+        process = app.Process(123, 10, 1024, "/bin/new-process")
+        app.attach_task_metrics([process], metrics)
+        self.assertIsNone(process.net_percent)
+        self.assertEqual(app.parse_task_metrics("unexpected output"), {})
+
+    def test_capacity_percentages_do_not_depend_on_other_process_traffic(self):
+        baseline = app.parse_task_metrics(TASKS, 2000, 200)[123]
+        more_traffic = TASKS.replace("600", "900").replace("60 100", "90 900")
+        changed = app.parse_task_metrics(more_traffic, 2000, 200)[123]
+        self.assertEqual(baseline, changed)
+        self.assertEqual(baseline["io_percent"], 20)
+        self.assertEqual(baseline["net_percent"], 15)
+
+    def test_task_rates_use_reported_elapsed_time_and_require_it(self):
+        metrics = app.parse_task_metrics(TASKS.replace("1000.00ms", "2000.00ms"), 2000, 200)
+        self.assertEqual(metrics[123]["io_read_rate"], 50)
+        self.assertEqual(metrics[123]["io_percent"], 10)
+        self.assertEqual(metrics[123]["net_percent"], 7.5)
+        for elapsed in ("", "(0ms elapsed)"):
+            metrics = app.parse_task_metrics(TASKS.replace("(1000.00ms elapsed)", elapsed), 2000, 200)
+            self.assertIsNone(metrics[123]["io_percent"])
+            self.assertIsNone(metrics[123]["net_receive_rate"])
+            self.assertEqual(metrics[123]["gpu_percent"], 25)
+
+    def test_full_duplex_capacity_uses_busier_direction_without_clipping(self):
+        self.assertEqual(app.capacity_percent(100, 100, 100, duplex=True), 100)
+        self.assertEqual(app.capacity_percent(100, 200, 100, duplex=True), 200)
+        self.assertEqual(app.capacity_percent(100, 100, 100), 200)
+        self.assertIsNone(app.capacity_percent(100, 100, None))
+        self.assertIsNone(app.capacity_percent(None, 100, 100))
+
+    def test_unknown_capacity_uses_throughput_for_display_sort_and_activity(self):
+        processes = [app.Process(123, 0, 0, "/bin/ollama"), app.Process(234, 0, 0, "/bin/LM Studio")]
+        app.attach_task_metrics(processes, app.parse_task_metrics(TASKS))
+        for process in processes:
+            process.gpu_percent = 0
+        snapshot = app.Snapshot(processes=processes)
+        self.assertEqual(app.traffic_labels(snapshot), ("IO M/s", "NetM/s"))
+        self.assertEqual(app.process_traffic(processes[0], "io", None), 400 / 1024 ** 2)
+        self.assertEqual(app.process_traffic(processes[1], "net", None), 160 / 1024 ** 2)
+        self.assertEqual([p.pid for p in app.selected_processes(snapshot, "io", True, "")], [234, 123])
+        self.assertEqual(app.selected_processes(snapshot, "net", True, "")[0].pid, 234)
+        self.assertIsNone(processes[0].io_percent)
+        snapshot.disk_capacity_rate = 2000
+        snapshot.network_capacity_rate = 200
+        self.assertEqual(app.traffic_labels(snapshot), ("IO%", "Net%"))
+
+    def test_network_capacity_only_uses_active_negotiated_full_duplex_links(self):
+        def link(name, media="1000baseT <full-duplex>", status="active"):
+            return f"{name}: flags=8863<UP,BROADCAST> mtu 1500\n media: autoselect ({media})\n status: {status}\n"
+        text = link("lo0") + link("en0") + link("en1", "10Gbase-T <full-duplex>", "inactive")
+        self.assertEqual(app.parse_network_capacity(text), 125_000_000)
+        self.assertEqual(app.parse_network_capacity(text + link("en2", "2.5Gbase-T <full-duplex>")), 437_500_000)
+        self.assertEqual(app.parse_network_capacity(link("en0", "10Gbase-T <full-duplex>")), 1_250_000_000)
+        self.assertIsNone(app.parse_network_capacity(text + link("en2", "autoselect")))
+        self.assertIsNone(app.parse_network_capacity(link("en0", "100baseTX <half-duplex>")))
+        self.assertIsNone(app.parse_network_capacity("unrecognized output"))
+
+    def test_capacity_options_are_positive_finite_and_convert_units(self):
+        for option in ("--disk-capacity-mibs", "--net-capacity-mbps"):
+            for invalid in ("0", "-1", "nan", "inf", "1e308"):
+                with self.subTest(option=option, invalid=invalid), patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        app.arguments([option, invalid])
+        output = io.StringIO()
+        with patch("sys.stdout", new=output):
+            self.assertEqual(app.main(["--demo", "--once", "--json", "--disk-capacity-mibs", "1000", "--net-capacity-mbps", "2500"]), 0)
+        snapshot = json.loads(output.getvalue())
+        self.assertEqual(snapshot["disk_capacity_rate"], 1000 * 1024 ** 2)
+        self.assertEqual(snapshot["network_capacity_rate"], 312_500_000)
+        self.assertAlmostEqual(snapshot["processes"][0]["io_percent"], 10)
+
+    def test_power_scale_tracks_new_loads_and_forgets_expired_peaks(self):
+        history = app.deque([3], maxlen=60)
+        self.assertEqual(app.power_ceiling(history), 10)
+        history.append(28)
+        self.assertEqual(app.power_ceiling(history), 35)
+        history.append(100)
+        self.assertEqual(app.power_ceiling(history), 130)
+        history.extend([1] * 60)
+        self.assertEqual(app.power_ceiling(history), 10)
+        self.assertEqual(app.power_ceiling([None]), 10)
+        self.assertEqual(app.power_ceiling([3, 60], maximum=40), 40)
+
+    def test_memory_uses_physical_compressor_and_actual_page_size(self):
+        values, size, pages = app.memory_values(VM_STAT, app.GIB)
+        self.assertEqual(size, 16384)
+        self.assertEqual(values["compressed"], 80 * size)
+        self.assertEqual(values["used"], (300 + 200 + 20 - 120 - 10 + 150 + 80) * size)
+        self.assertEqual(values["free"], 120 * size)
+        self.assertEqual(pages["Swapouts"], 34)
+
+    def test_intel_page_size_and_missing_fields(self):
+        size, _ = app.parse_vm_stat(VM_STAT.replace("16384", "4096"))
+        self.assertEqual(size, 4096)
+        with self.assertRaises(ValueError):
+            app.parse_vm_stat("command failed")
+        with self.assertRaises(ValueError):
+            app.parse_vm_stat("Mach Virtual Memory Statistics: (page size of 16384 bytes)")
+
+    def test_swap_units_and_zero(self):
+        self.assertEqual(app.parse_swap("total = 2048.00M used = 542.25M free = 1505.75M (encrypted)"),
+                         (int(542.25 * 1024 ** 2), 2 * app.GIB))
+        self.assertEqual(app.parse_swap("total = 0.00M used = 0.00M free = 0.00M"), (0, 0))
+        self.assertEqual(app.parse_swap("total = 1G used = 128K"), (128 * 1024, app.GIB))
+        with self.assertRaises(ValueError):
+            app.parse_swap("unavailable")
+
+    def test_gpu_active_residency_not_requested_state(self):
+        self.assertEqual(app.parse_gpu(GPU), dict(gpu_percent=81.25, gpu_watts=4.567, gpu_mhz=1128))
+        self.assertEqual(app.parse_gpu("GPU HW active residency: 0.00%\nGPU Power: 0 mW")["gpu_percent"], 0)
+        self.assertEqual(app.parse_gpu("GPU Power: 1.25 W")["gpu_watts"], 1.25)
+
+    def test_missing_gpu_metrics_are_unavailable_not_idle(self):
+        self.assertEqual(app.parse_gpu("GPU SW requested state: (P1 : 100%)"),
+                         dict(gpu_percent=None, gpu_watts=None, gpu_mhz=None))
+        self.assertIsNone(app.parse_gpu("GPU HW active residency: 101%")["gpu_percent"])
+
+    def test_power_converts_watts_and_preserves_reported_total(self):
+        self.assertEqual(app.parse_power(GPU + POWER),
+                         dict(cpu_watts=2.5, ane_watts=.125, combined_watts=7.192))
+        self.assertEqual(app.parse_power("CPU Power: 1.5 W\nANE Power: 0 mW\n"),
+                         dict(cpu_watts=1.5, ane_watts=0, combined_watts=None))
+        self.assertIsNone(app.parse_power("GPU Power: 500 mW")["combined_watts"])
+
+    def test_cpu_uses_all_core_delta_and_handles_counter_wrap(self):
+        result = app.cpu_usage((100, 50, 500, 10), (130, 60, 555, 15))
+        self.assertEqual(result, dict(cpu_percent=45, cpu_user=35, cpu_system=10))
+        self.assertEqual(app.cpu_usage((0, 0, 0, 0), (0, 0, 100, 0))["cpu_percent"], 0)
+        self.assertEqual(app.cpu_usage((0xFFFFFFFE, 0, 0, 0), (2, 0, 4, 0))["cpu_percent"], 50)
+        self.assertIsNone(app.cpu_usage((1, 2, 3, 4), (1, 2, 3, 4))["cpu_percent"])
+
+    def test_graphs_scale_power_in_watts_and_keep_unknowns(self):
+        self.assertEqual(app.sparkline([0, None, 10], 3, 10), "▁?█")
+        self.assertEqual(app.sparkline([0, 5, 10], 2, 10, unicode=False), "=@")
+
+    def test_stacked_meters_preserve_categories_and_handle_missing_values(self):
+        self.assertEqual(app.meter_cells([(35, 2), (10, 4)], 20),
+                         ([2] * 7 + [4] * 2 + [7] * 11, True))
+        cells, known = app.meter_cells([(80, 2), (80, 4)], 10)
+        self.assertTrue(known)
+        self.assertEqual(len(cells), 10)
+        self.assertEqual(app.meter_cells([(None, 2)], 10), ([7] * 10, False))
+        self.assertEqual([app.load_color(v) for v in (0, 50, 70, 90, None)], [2, 3, 6, 4, 7])
+        self.assertEqual([app.gpu_color(v) for v in (0, 50, 64.9, 65, 100, None)], [2, 2, 2, 4, 4, 7])
+
+    def test_processes_allow_spaces_in_paths_and_multicore_cpu(self):
+        rows = app.parse_processes(" 123 241.5 1048576 /Applications/LM Studio.app/Contents/MacOS/LM Studio\ninvalid\n")
+        self.assertEqual(rows[0].rss, app.GIB)
+        self.assertEqual(rows[0].cpu, 241.5)
+        snapshot = app.Snapshot(processes=rows + [app.Process(2, 1, 2 * app.GIB, "/bin/zsh")])
+        self.assertEqual(app.selected_processes(snapshot, "memory", False, "")[0].pid, 2)
+        self.assertEqual(app.selected_processes(snapshot, "cpu", True, "STUDIO")[0].pid, 123)
+
+    def test_control_characters_cannot_reach_terminal(self):
+        self.assertEqual(app.clean("name\x1b[2J\n"), "name?[2J?")
+
+
+class CpuMeterTests(unittest.TestCase):
+    def test_per_core_deltas_are_independent(self):
+        meter = app.CpuMeter(per_core=True)
+        with patch.object(meter, "read", side_effect=[(0, 0, 0, 0), (40, 20, 140, 0)]), \
+                patch.object(meter, "read_cores", side_effect=[[(0, 0, 0, 0), (0, 0, 0, 0)],
+                                                              [(40, 10, 50, 0), (0, 10, 90, 0)]]), \
+                patch.object(app.time, "sleep"):
+            meter.start()
+            sample = meter.finish()
+        self.assertEqual([core["cpu_percent"] for core in sample["cpu_cores"]], [50, 10])
+        self.assertEqual(sample["cpu_percent"], 30)
+
+    def test_native_core_buffer_is_read_and_released(self):
+        ticks = (app.ctypes.c_int32 * 8)(1, 2, 3, 4, 5, 6, 7, 8)
+        def native(host, flavor, cores, data, count):
+            self.assertEqual(flavor, 2)
+            app.ctypes.cast(cores, app.ctypes.POINTER(app.ctypes.c_uint32))[0] = 2
+            app.ctypes.cast(count, app.ctypes.POINTER(app.ctypes.c_uint32))[0] = 8
+            app.ctypes.cast(data, app.ctypes.POINTER(app.ctypes.POINTER(app.ctypes.c_int32)))[0] = app.ctypes.cast(ticks, app.ctypes.POINTER(app.ctypes.c_int32))
+            return 0
+        release = Mock(return_value=0)
+        meter = app.CpuMeter(True)
+        meter.library = SimpleNamespace(host_processor_info=native, vm_deallocate=release)
+        meter.host, meter.task = 1, 2
+        self.assertEqual(meter.read_cores(), [(1, 2, 3, 4), (5, 6, 7, 8)])
+        self.assertEqual(release.call_args.args[0], 2)
+        self.assertEqual(release.call_args.args[2], 32)
+
+    def test_short_cpu_window_waits_before_reading_delta(self):
+        meter = app.CpuMeter()
+        with patch.object(meter, "read", side_effect=[(0, 0, 0, 0), (30, 20, 50, 0)]), \
+                patch.object(app.time, "monotonic", side_effect=[1, 1.02]), \
+                patch.object(app.time, "sleep") as sleep:
+            meter.start()
+            self.assertEqual(meter.finish()["cpu_percent"], 50)
+        self.assertAlmostEqual(sleep.call_args.args[0], .08)
+
+
+class FootprintTests(unittest.TestCase):
+    def test_native_footprint_uses_correct_layout_and_keeps_bytes(self):
+        self.assertEqual(app.ctypes.sizeof(app.RusageInfoV0), 96)
+        self.assertEqual(app.RusageInfoV0.phys_footprint.offset, 72)
+        def native(pid, flavor, buffer):
+            self.assertEqual((pid, flavor), (123, 0))
+            usage = app.ctypes.cast(buffer, app.ctypes.POINTER(app.RusageInfoV0)).contents
+            usage.resident_size = 100
+            usage.phys_footprint = 456
+            return 0
+        reader = app.FootprintReader()
+        reader.library = SimpleNamespace(proc_pid_rusage=native)
+        self.assertEqual(reader.read(123), 456)
+        reader.library.proc_pid_rusage = lambda *args: -1
+        self.assertIsNone(reader.read(123))
+
+    def test_missing_library_returns_unavailable_without_retrying(self):
+        reader = app.FootprintReader()
+        with patch.object(app.ctypes, "CDLL", side_effect=OSError("unavailable")) as load:
+            self.assertIsNone(reader.read(1))
+            self.assertIsNone(reader.read(2))
+        load.assert_called_once()
+
+
+class DiskMeterTests(unittest.TestCase):
+    def test_plist_reads_storage_counters_and_deduplicates_ids(self):
+        record = {"IORegistryEntryID": 42,
+                  "Statistics": {"Bytes (Read)": 100, "Bytes (Write)": 200}}
+        text = app.plistlib.dumps([record, record]).decode()
+        self.assertEqual(app.parse_disks(text), {42: (100, 200)})
+        with self.assertRaises(ValueError):
+            app.parse_disks(app.plistlib.dumps([]).decode())
+        with self.assertRaises(ValueError):
+            app.parse_disks("<plist><array>broken")
+
+    def test_rates_use_real_elapsed_time_and_ignore_new_devices(self):
+        meter = app.DiskMeter()
+        with patch.object(meter, "read", side_effect=[
+                (10, {1: (100, 200), 2: (300, 400)}),
+                (12, {1: (300, 300), 2: (500, 700), 3: (10 ** 12, 10 ** 12)}),
+                (16, {1: (700, 500), 2: (900, 1300), 3: (10 ** 12, 10 ** 12)})]):
+            meter.start()
+            first = meter.finish()
+            meter.start()  # Must retain the last baseline, not read again.
+            second = meter.finish()
+        self.assertEqual((first["disk_read_rate"], first["disk_write_rate"]), (200, 200))
+        self.assertEqual((second["disk_read_rate"], second["disk_write_rate"]), (200, 200))
+
+    def test_reset_or_removed_disks_do_not_create_spikes(self):
+        meter = app.DiskMeter()
+        with patch.object(meter, "read", side_effect=[
+                (10, {1: (1000, 1000), 2: (100, 100)}),
+                (12, {1: (0, 0), 3: (999999, 999999)}),
+                (14, {1: (0, 0), 3: (999999, 999999)})]):
+            meter.start()
+            self.assertIsNone(meter.finish()["disk_read_rate"])
+            idle = meter.finish()
+        self.assertEqual(idle["disk_read_rate"], 0)
+        self.assertEqual(idle["disk_write_rate"], 0)
+
+
+NETWORK = """Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+lo0 16384 <Link#1> - 10 0 999999 10 0 999999 0
+en0 1500 <Link#4> aa:bb:cc:dd:ee:ff 10 0 1000 20 0 2000 0
+en0 1500 192.168.1 192.168.1.2 10 - 1000 20 - 2000 -
+en0 1500 fe80:: fe80::1 10 - 1000 20 - 2000 -
+en1 1500 <Link#5> aa:bb:cc:dd:ee:11 1 0 3000 2 0 4000 0
+en9* 1500 <Link#8> aa:bb:cc:dd:ee:22 1 0 9000 2 0 9000 0
+utun0 1500 <Link#9> 10 0 5000 10 0 6000 0
+"""
+
+
+class NetworkMeterTests(unittest.TestCase):
+    def test_parser_deduplicates_addresses_and_defaults_to_physical_interfaces(self):
+        self.assertEqual(app.parse_network(NETWORK),
+                         {("en0", "<Link#4>"): (1000, 2000), ("en1", "<Link#5>"): (3000, 4000)})
+        self.assertEqual(app.parse_network(NETWORK, "utun0"), {("utun0", "<Link#9>"): (5000, 6000)})
+        with self.assertRaises(ValueError):
+            app.parse_network("invalid output")
+        with self.assertRaises(ValueError):
+            app.parse_network(NETWORK, "en99")
+
+    def test_network_rates_ignore_reattached_or_reset_interfaces(self):
+        meter = app.NetworkMeter()
+        with patch.object(meter, "read", side_effect=[
+                (10, {("en0", 1): (100, 100)}),
+                (12, {("en0", 1): (500, 300), ("en1", 2): (99999, 99999)}),
+                (14, {("en0", 3): (999999, 999999), ("en1", 2): (0, 0)})]):
+            meter.start()
+            rates = meter.finish()
+            reset = meter.finish()
+        self.assertEqual(rates["network_receive_rate"], 200)
+        self.assertEqual(rates["network_send_rate"], 100)
+        self.assertIsNone(reset["network_receive_rate"])
+
+
+
+class CollectorTests(unittest.TestCase):
+    def setUp(self):
+        cpu = patch.object(app, "CpuMeter")
+        self.cpu = cpu.start().return_value
+        self.cpu.finish.return_value = dict(cpu_percent=45, cpu_user=35, cpu_system=10)
+        self.addCleanup(cpu.stop)
+        footprints = patch.object(app, "FootprintReader")
+        self.footprints = footprints.start().return_value
+        self.footprints.read.return_value = 2 * app.GIB
+        self.addCleanup(footprints.stop)
+        disk = patch.object(app, "DiskMeter")
+        self.disk = disk.start().return_value
+        self.disk.finish.return_value = dict(disk_read_rate=1024, disk_write_rate=2048,
+                                           disk_status="test storage counters")
+        self.addCleanup(disk.stop)
+        network = patch.object(app, "NetworkMeter")
+        self.network = network.start().return_value
+        self.network.finish.return_value = dict(network_receive_rate=1024, network_send_rate=2048,
+                                              network_status="test network counters")
+        self.addCleanup(network.stop)
+
+    def command(self, command, **kwargs):
+        key = command[-1]
+        if key == "hw.memsize":
+            return str(16 * app.GIB)
+        if key == "machdep.cpu.brand_string":
+            return "Apple M2"
+        if command[0] == "/usr/bin/vm_stat":
+            return VM_STAT
+        if key == "vm.swapusage":
+            return "total = 1024.00M used = 128.00M free = 896.00M"
+        if key == "kern.memorystatus_vm_pressure_level":
+            return "2"
+        if command[0] == "/bin/ps":
+            return "123 125.0 1048576 /usr/local/bin/ollama"
+        raise RuntimeError("sudo: a password is required")
+
+    def test_network_capacity_refreshes_and_manual_reference_skips_detection(self):
+        speeds = iter(("1000baseT", "100baseTX"))
+        calls = []
+        def commands(command, **kwargs):
+            calls.append(command)
+            if command[0] == "/sbin/ifconfig":
+                return f"en0: flags=8863<UP> mtu 1500\n media: autoselect ({next(speeds)} <full-duplex>)\n status: active\n"
+            return self.command(command, **kwargs)
+        with patch.object(app, "run", side_effect=commands):
+            collector = app.Collector(1, no_gpu=True)
+            self.assertEqual(collector.sample().network_capacity_rate, 125_000_000)
+            self.assertEqual(collector.sample().network_capacity_rate, 12_500_000)
+            calls.clear()
+            snapshot = app.Collector(1, no_gpu=True, disk_capacity=2000, net_capacity=200).sample()
+        self.assertNotIn(["/sbin/ifconfig", "-a"], calls)
+        self.assertEqual(snapshot.network_capacity_rate, 200)
+        self.assertEqual(snapshot.disk_capacity_rate, 2000)
+        self.assertIn("Manual", snapshot.network_capacity_source)
+
+    def test_no_sudo_still_collects_memory_and_processes(self):
+        with patch.object(app, "run", side_effect=self.command), patch.object(app.os, "geteuid", return_value=501):
+            snapshot = app.Collector(1).sample()
+        self.assertIsNone(snapshot.gpu_percent)
+        self.assertIn("sudo -v", snapshot.gpu_status)
+        self.assertEqual(snapshot.pressure, "warning")
+        self.assertEqual(snapshot.total, 16 * app.GIB)
+        self.assertEqual(len(snapshot.processes), 1)
+        self.assertFalse(snapshot.errors)
+        self.assertEqual(snapshot.processes[0].footprint, 2 * app.GIB)
+
+    def test_swap_rates_use_elapsed_time_not_requested_interval(self):
+        with patch.object(app, "run", side_effect=self.command), patch.object(app.time, "monotonic", side_effect=[10, 12]):
+            collector = app.Collector(1, no_gpu=True)
+            first = collector.sample()
+            collector.previous_swap = (10, 10, 30)
+            second = collector.sample()
+        self.assertIsNone(first.swap_in_rate)
+        self.assertEqual(second.swap_in_rate, 2 * 16384 / 2)
+        self.assertEqual(second.swap_out_rate, 4 * 16384 / 2)
+
+    def test_unknown_pressure_is_not_fabricated(self):
+        def commands(command, **kwargs):
+            if command[-1] == "kern.memorystatus_vm_pressure_level":
+                raise RuntimeError("unknown oid")
+            return self.command(command, **kwargs)
+        with patch.object(app, "run", side_effect=commands):
+            snapshot = app.Collector(1, no_gpu=True).sample()
+        self.assertEqual(snapshot.pressure, "unknown")
+
+    def test_power_and_gpu_use_one_privileged_sample(self):
+        def commands(command, **kwargs):
+            if "/usr/bin/powermetrics" in command:
+                self.assertIn("tasks,cpu_power,gpu_power", command)
+                return TASKS + GPU + POWER
+            return self.command(command, **kwargs)
+        with patch.object(app, "run", side_effect=commands):
+            snapshot = app.Collector(1).sample()
+        self.assertEqual(snapshot.combined_watts, 7.192)
+        self.assertEqual(snapshot.gpu_percent, 81.25)
+        self.assertEqual(snapshot.cpu_percent, 45)
+        self.assertIn("Estimated chip power", snapshot.power_status)
+        self.assertEqual(snapshot.processes[0].gpu_percent, 25)
+        self.assertIsNone(snapshot.processes[0].io_percent)
+        self.assertEqual(snapshot.processes[0].io_read_rate, 100)
+
+    def test_task_percentages_use_configured_capacities_in_live_collector(self):
+        def commands(command, **kwargs):
+            if "/usr/bin/powermetrics" in command:
+                return TASKS.replace("1000.00ms", "2000.00ms") + GPU + POWER
+            return self.command(command, **kwargs)
+        with patch.object(app, "run", side_effect=commands):
+            snapshot = app.Collector(1, disk_capacity=2000, net_capacity=200).sample()
+        self.assertEqual(snapshot.processes[0].io_percent, 10)
+        self.assertEqual(snapshot.processes[0].net_percent, 7.5)
+        self.assertIn("Net% ref", snapshot.process_status)
+
+    def test_unsupported_task_flags_fall_back_to_power_only(self):
+        commands_seen = []
+        def commands(command, **kwargs):
+            if "/usr/bin/powermetrics" in command:
+                commands_seen.append(command)
+                if "--show-process-gpu" in command:
+                    raise RuntimeError("unsupported option --show-process-gpu")
+                return GPU + POWER
+            return self.command(command, **kwargs)
+        with patch.object(app, "run", side_effect=commands):
+            collector = app.Collector(1)
+            first = collector.sample()
+            second = collector.sample()
+        self.assertEqual(len(commands_seen), 3)
+        self.assertFalse(collector.task_sampling)
+        self.assertEqual(second.gpu_percent, 81.25)
+        self.assertIsNone(first.processes[0].gpu_percent)
+
+    def test_cpu_failure_does_not_hide_ram_or_power(self):
+        self.cpu.start.side_effect = OSError("counters unavailable")
+        with patch.object(app, "run", side_effect=self.command):
+            snapshot = app.Collector(1, no_gpu=True).sample()
+        self.assertIsNone(snapshot.cpu_percent)
+        self.assertEqual(snapshot.total, 16 * app.GIB)
+        self.assertIn("CPU:", snapshot.errors[0])
+        self.assertEqual(snapshot.power_status, "Disabled (--no-gpu)")
+
+    def test_disk_failure_keeps_other_metrics_available(self):
+        self.disk.finish.side_effect = RuntimeError("counter access failed")
+        with patch.object(app, "run", side_effect=self.command):
+            snapshot = app.Collector(1, no_gpu=True).sample()
+        self.assertIsNone(snapshot.disk_read_rate)
+        self.assertIn("unavailable", snapshot.disk_status)
+        self.assertEqual(snapshot.cpu_percent, 45)
+        self.assertEqual(snapshot.total, 16 * app.GIB)
+        self.assertIsNone(self.disk.previous)
+
+    def test_network_failure_keeps_disk_and_cpu_available(self):
+        self.network.finish.side_effect = RuntimeError("network counters unavailable")
+        with patch.object(app, "run", side_effect=self.command):
+            snapshot = app.Collector(1, no_gpu=True).sample()
+        self.assertIsNone(snapshot.network_receive_rate)
+        self.assertIn("unavailable", snapshot.network_status)
+        self.assertEqual(snapshot.disk_read_rate, 1024)
+        self.assertEqual(snapshot.cpu_percent, 45)
+
+
+class CliTests(unittest.TestCase):
+    def test_interactive_mode_collects_cores_for_live_view_toggle(self):
+        with patch.object(app.sys.stdout, "isatty", return_value=True), \
+                patch.object(app.sys.stdin, "isatty", return_value=True), \
+                patch.object(app, "DemoCollector") as collector, \
+                patch.object(app, "Sampler"), patch.object(app.curses, "wrapper"):
+            self.assertEqual(app.main(["--demo"]), 0)
+        self.assertTrue(collector.call_args.args[0])
+
+    def test_demo_per_core_footprint_and_active_filter(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["--demo", "--once", "--json", "--per-core", "--active-only"]), 0)
+        record = json.loads(output.getvalue())
+        self.assertEqual(len(record["cpu_cores"]), 8)
+        self.assertEqual(len(record["processes"]), 3)
+        self.assertTrue(all(row["footprint"] is not None for row in record["processes"]))
+    def test_max_power_requires_a_valid_positive_value(self):
+        self.assertEqual(app.arguments(["--max-power", "40"]).max_power, 40)
+        for value in ("nan", "inf", "0", "-1"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                app.arguments(["--max-power", value])
+    def test_demo_json_is_marked_and_filters_processes(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["--demo", "--once", "--json", "--filter", "ollama"]), 0)
+        record = json.loads(output.getvalue())
+        self.assertTrue(record["simulated"])
+        self.assertEqual(len(record["processes"]), 1)
+        self.assertEqual(record["total"], 16 * app.GIB)
+        self.assertGreater(record["cpu_percent"], 0)
+        self.assertAlmostEqual(record["combined_watts"], record["cpu_watts"] + record["gpu_watts"] + record["ane_watts"])
+
+    def test_bad_intervals(self):
+        for value in ("nan", "inf", "0", "-1", "61"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                app.arguments(["--interval", value])
+
+    def test_live_mode_rejects_other_platforms(self):
+        with patch.object(app.sys, "platform", "linux"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(app.main(["--once"]), 2)
+
+
+class DashboardTests(unittest.TestCase):
+    class Terminal:
+        def __init__(self, height, width):
+            self.height, self.width = height, width
+            self.lines = [[" "] * width for _ in range(height)]
+            self.calls = []
+
+        def timeout(self, value): pass
+        def getmaxyx(self): return self.height, self.width
+        def erase(self): pass
+        def refresh(self): pass
+        def getch(self): return ord("q")
+
+        def addnstr(self, row, col, text, limit, attr):
+            self.calls.append((row, col, text[:limit], attr))
+            for index, char in enumerate(text[:limit]):
+                self.lines[row][col + index] = char
+
+
+    def test_one_key_toggles_cpu_view_in_both_directions(self):
+        collector = app.DemoCollector(per_core=True)
+        sampler = SimpleNamespace(collector=collector, snapshot=collector.sample(), error=None)
+        terminal = self.Terminal(32, 100)
+        frames = []
+        terminal.erase = lambda: setattr(terminal, "lines", [[" "] * terminal.width for _ in range(terminal.height)])
+        terminal.refresh = lambda: frames.append("\n".join("".join(line) for line in terminal.lines))
+        keys = iter((ord("1"), ord("1"), ord("q")))
+        terminal.getch = lambda: next(keys)
+        args = app.arguments(["--demo"])
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, sampler, args)
+        self.assertEqual(len(frames), 3)
+        self.assertNotIn("CPU / PER CORE", frames[0])
+        self.assertIn("CPU / PER CORE", frames[1])
+        self.assertNotIn("CPU / PER CORE", frames[2])
+        self.assertIn("1 CPU cores", frames[0])
+        self.assertFalse(args.per_core)
+        self.assertTrue(collector.per_core)
+
+    def test_one_key_recovers_from_per_core_layout_that_is_too_tall(self):
+        collector = app.DemoCollector(per_core=True)
+        snapshot = collector.sample()
+        snapshot.cpu_cores *= 5
+        sampler = SimpleNamespace(collector=collector, snapshot=snapshot, error=None)
+        terminal = self.Terminal(24, 76)
+        frames = []
+        terminal.erase = lambda: setattr(terminal, "lines", [[" "] * terminal.width for _ in range(terminal.height)])
+        terminal.refresh = lambda: frames.append("\n".join("".join(line) for line in terminal.lines))
+        keys = iter((ord("1"), ord("q")))
+        terminal.getch = lambda: next(keys)
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, sampler, app.arguments(["--demo", "--per-core"]))
+        self.assertIn("Resize terminal", frames[0])
+        self.assertNotIn("Resize terminal", frames[1])
+        self.assertIn("DISK I/O", frames[1])
+
+    def test_swap_text_precision_placement_and_capacity_scaling(self):
+        collector = app.DemoCollector()
+        snapshot = collector.sample()
+        snapshot.total = 24 * app.GIB
+        snapshot.swap_total = 12 * app.GIB
+        snapshot.swap_used = 1.23456789 * app.GIB
+        for width in (32, 43, 74, 120):
+            with self.subTest(width=width):
+                half, usage, suffix, below = app.swap_layout(snapshot, width)
+                self.assertNotIn("1.23/12G", suffix)
+                self.assertIn("1.23/12G", " ".join(below))
+                self.assertIn("%", suffix)
+                self.assertAlmostEqual(usage, 1.23456789 / 12 * 100)
+                self.assertLessEqual(7 + half + len(suffix), width)
+                for line in below:
+                    self.assertLessEqual(len(line), width)
+                snapshot.total = 12 * app.GIB
+                full = app.swap_layout(snapshot, width)[0]
+                self.assertEqual(half, round(full / 2))
+                snapshot.total = 24 * app.GIB
+                self.assertIn("In0.0M/sOut0.0M/s", "".join("".join(below).split()))
+                self.assertTrue(below)
+        snapshot.swap_used = None
+        self.assertIsNone(app.swap_layout(snapshot, 32)[1])
+        self.assertIn("N/A/12G", " ".join(app.swap_layout(snapshot, 32)[3]))
+
+    def test_per_core_layout_and_peak_headline_fit_minimum_terminal(self):
+        collector = app.DemoCollector(per_core=True)
+        snapshot = collector.sample()
+        snapshot.cpu_cores[0].update(cpu_percent=100, cpu_user=100, cpu_system=0)
+        sampler = SimpleNamespace(collector=collector, snapshot=snapshot, error=None)
+        terminal = self.Terminal(24, 76)
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, sampler, app.arguments(["--demo", "--per-core"]))
+        output = "\n".join("".join(line) for line in terminal.lines)
+        self.assertIn("CPU / PER CORE", output)
+        self.assertIn("100%", output)
+        self.assertIn("[Peak ", "".join(terminal.lines[12]))
+        self.assertIn("Pressure NORMAL", "".join(terminal.lines[12]))
+        self.assertIn("DISK I/O", output)
+        self.assertIn("NET I/O", output)
+        self.assertNotIn("Resize terminal", output)
+        for index in range(8):
+            row, col = 6 + index // 2, 2 + (index % 2) * 16
+            self.assertEqual("".join(terminal.lines[row][col:col + 2]), f"{index:02d}")
+
+    def test_four_panels_fit_supported_terminal_sizes(self):
+        collector = app.DemoCollector()
+        sampler = SimpleNamespace(collector=collector, snapshot=collector.sample(), error=None)
+        sampler.snapshot.processes[0].footprint = None
+        # RAM, allocated swap and used swap are GiB. Width is relative to RAM;
+        # the fill and percentage are relative to the current swap allocation.
+        cases = [(24, 76, 16, 1, .5, "50.0%"), (32, 100, 16, 1, .5, "50.0%"),
+                 (40, 160, 16, 1, .5, "50.0%"), (24, 76, 16, 0, 0, "0.0%"),
+                 (24, 76, 16, None, None, "N/A"), (24, 76, 16, 24, 12, "50.0%"),
+                 (32, 100, 24, 12, 3, "25.0%"), (32, 100, 24, 6, 3, "50.0%")]
+        for height, width, ram, swap_total, swap_used, swap_label in cases:
+            with self.subTest(size=(height, width), capacity=swap_total, swap=swap_used):
+                sampler.snapshot.total = ram * app.GIB
+                sampler.snapshot.swap_total = swap_total * app.GIB if swap_total is not None else None
+                sampler.snapshot.swap_used = swap_used * app.GIB if swap_used is not None else None
+                terminal = self.Terminal(height, width)
+                with patch.object(app.curses, "curs_set"), \
+                        patch.object(app.curses, "has_colors", return_value=True), \
+                        patch.object(app.curses, "start_color"), \
+                        patch.object(app.curses, "use_default_colors"), \
+                        patch.object(app.curses, "init_pair"), \
+                        patch.object(app.curses, "COLORS", 256, create=True), \
+                        patch.object(app.curses, "color_pair", side_effect=lambda color: color << 8):
+                    args = app.arguments(["--demo", "--max-power", "40"] if height == 40 else ["--demo"])
+                    app.screen(terminal, sampler, args)
+                output = "\n".join("".join(line) for line in terminal.lines)
+                for label in ("CPU", "GPU", "RAM / UNIFIED", "POWER / CHIP ESTIMATE",
+                              "Pressure NORMAL", "DISK I/O", "NET I/O", "Read", "Write", "Recv", "Send"):
+                    self.assertIn(label, output)
+                left = (width - 3) // 2
+                cpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                              if row == 5 and 3 <= col < left - 11 and text == "█"}
+                gpu_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                              if row == 5 and col > left + 4 and text == "█"}
+                self.assertEqual(cpu_colors, {2 << 8, 4 << 8})
+                self.assertEqual(gpu_colors, {2 << 8, 4 << 8})
+                gpu_history_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                                      if row == 8 and col >= left + 10 and text in "▁▂▃▄▅▆▇█"}
+                self.assertEqual(gpu_history_colors, {4 << 8})
+                detail_lines = app.memory_details(sampler.snapshot, left - 4)
+                expected_width, _, suffix, swap_below = app.swap_layout(sampler.snapshot, left - 4)
+                swap_row = 13 + len(detail_lines)
+                swap_line = "".join(terminal.lines[swap_row][:left])
+                self.assertIn("Swap", swap_line)
+                self.assertIn(swap_label, swap_line)
+                swap_cells = [text for row, col, text, attr in terminal.calls
+                              if row == swap_row and 8 <= col < 8 + expected_width and text in ("█", "░", "?")]
+                self.assertEqual(len(swap_cells), expected_width)
+                filled = round(expected_width * swap_used / swap_total) if swap_total else 0
+                self.assertEqual(swap_cells.count("█"), filled)
+                self.assertIn("0-40W fixed" if height == 40 else "auto", output)
+                self.assertNotIn("+/-", output)
+                self.assertIn("USED | Pressure NORMAL", "".join(terminal.lines[11][:left]))
+                io_top = 10 + max(7, 5 + len(detail_lines) + len(swap_below))
+                details_rendered = " ".join("".join(terminal.lines[row][:left]) for row in range(13, swap_row))
+                for label in ("Wired", "Cache", "Comp", "1.20"):
+                    self.assertIn(label, details_rendered)
+                self.assertIn(suffix.strip(), swap_line)
+                swap_area = " ".join("".join(terminal.lines[row][:left]) for row in range(swap_row, io_top - 1))
+                self.assertIn("In0.0M/sOut0.0M/s", "".join(swap_area.replace("│", "").split()))
+                self.assertNotIn("Pressure NORMAL / Swp", output)
+                power_line = "".join(terminal.lines[11][left + 2:])
+                self.assertIn("[Peak ", power_line)
+                self.assertNotIn("peak", "".join(terminal.lines[13]).lower())
+                expanded = height >= io_top + 12
+                for start, end in [(2, left - 2), (left + 4, width - 3)]:
+                    colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                              if row == io_top + 2 and start <= col < end and text in "▁▂▃▄▅▆▇█"}
+                    self.assertEqual(colors, {2 << 8} if expanded else {2 << 8, 4 << 8})
+                    if expanded:
+                        colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
+                                  if row == io_top + 3 and start <= col < end and text in "▁▂▃▄▅▆▇█"}
+                        self.assertEqual(colors, {4 << 8})
+                        graph_columns = [min(col for row, col, text, attr in terminal.calls
+                                             if row == graph_row and start <= col < end and text in "▁▂▃▄▅▆▇█")
+                                         for graph_row in (io_top + 2, io_top + 3)]
+                        self.assertEqual(graph_columns[0], graph_columns[1])
+                if expanded:
+                    for label in ("GPU%", "IO M/s", "Net%", "Foot GiB"):
+                        self.assertIn(label, output)
+                    self.assertEqual("".join(terminal.lines[io_top + 8][47:55]).strip(), "N/A")
+
+
+if __name__ == "__main__":
+    unittest.main()
