@@ -12,6 +12,7 @@ import platform
 import plistlib
 import re
 import subprocess
+import struct
 import sys
 import textwrap
 import threading
@@ -39,6 +40,7 @@ class Process:
     io_write_rate: Optional[float] = None
     net_receive_rate: Optional[float] = None
     net_send_rate: Optional[float] = None
+    ppid: Optional[int] = None
 
 
 @dataclass
@@ -66,6 +68,8 @@ class Snapshot:
     cpu_watts: Optional[float] = None
     ane_watts: Optional[float] = None
     combined_watts: Optional[float] = None
+    system_watts: Optional[float] = None
+    system_power_status: str = "System power sensor unavailable"
     power_status: str = "Waiting for first sample"
     disk_read_rate: Optional[float] = None
     disk_write_rate: Optional[float] = None
@@ -76,6 +80,16 @@ class Snapshot:
     disk_capacity_rate: Optional[float] = None
     network_capacity_rate: Optional[float] = None
     network_capacity_source: str = "Unknown"
+    thermal_state: str = "unknown"
+    thermal_status: str = "Thermal state unavailable"
+    cpu_average: Optional[float] = None
+    cpu_peak: Optional[float] = None
+    gpu_average: Optional[float] = None
+    gpu_peak: Optional[float] = None
+    memory_average: Optional[float] = None
+    memory_peak: Optional[int] = None
+    energy_wh: Optional[float] = None
+    energy_seconds: float = 0
     process_status: str = "Per-process GPU/I/O/network metrics unavailable"
     processes: list = field(default_factory=list)
     errors: list = field(default_factory=list)
@@ -487,14 +501,203 @@ class NetworkMeter(DiskMeter):
         return time.monotonic(), counters
 
 
+class SMCVersion(ctypes.Structure):
+    _fields_ = [("major", ctypes.c_uint8), ("minor", ctypes.c_uint8),
+                ("build", ctypes.c_uint8), ("reserved", ctypes.c_uint8), ("release", ctypes.c_uint16)]
+
+
+class SMCLimits(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint16), ("length", ctypes.c_uint16),
+                ("cpu", ctypes.c_uint32), ("gpu", ctypes.c_uint32), ("memory", ctypes.c_uint32)]
+
+
+class SMCKeyInfo(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("type", ctypes.c_uint32), ("attributes", ctypes.c_uint8)]
+
+
+class SMCData(ctypes.Structure):
+    # AppleSMC's 80-byte user-client message layout; only read operations are used.
+    _fields_ = [("key", ctypes.c_uint32), ("version", SMCVersion), ("limits", SMCLimits),
+                ("info", SMCKeyInfo), ("result", ctypes.c_uint8), ("status", ctypes.c_uint8),
+                ("command", ctypes.c_uint8), ("index", ctypes.c_uint32), ("bytes", ctypes.c_uint8 * 32)]
+
+
+class SystemPowerReader:
+    """Best-effort, read-only AppleSMC PSTR system-power sensor (not chip sum)."""
+    def __init__(self):
+        self.library = None
+        self.failed = False
+        self.status = "System power sensor unavailable"
+
+    def load(self):
+        if ctypes.sizeof(SMCData) != 80:
+            raise RuntimeError("Unexpected AppleSMC message layout")
+        self.system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        self.task = ctypes.c_uint32.in_dll(self.system, "mach_task_self_").value
+        library = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        signatures = {
+            "IOServiceMatching": ([ctypes.c_char_p], ctypes.c_void_p),
+            "IOServiceGetMatchingService": ([ctypes.c_uint32, ctypes.c_void_p], ctypes.c_uint32),
+            "IOServiceOpen": ([ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                               ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int),
+            "IOObjectRelease": ([ctypes.c_uint32], ctypes.c_int),
+            "IOServiceClose": ([ctypes.c_uint32], ctypes.c_int),
+            "IOConnectCallStructMethod": ([ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+                                           ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_int),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(library, name)
+            function.argtypes, function.restype = arguments, result
+        self.library = library
+
+    def query(self, connection, request):
+        response = SMCData()
+        size = ctypes.c_size_t(ctypes.sizeof(response))
+        result = self.library.IOConnectCallStructMethod(connection, 2, ctypes.byref(request), ctypes.sizeof(request),
+                                                        ctypes.byref(response), ctypes.byref(size))
+        if result or size.value != ctypes.sizeof(response) or response.result:
+            raise RuntimeError("AppleSMC PSTR read unavailable")
+        return response
+
+    def read(self):
+        if self.failed:
+            return None
+        connection = ctypes.c_uint32()
+        try:
+            if self.library is None:
+                try:
+                    self.load()
+                except (OSError, AttributeError, RuntimeError, ValueError):
+                    self.failed = True
+                    raise
+            matching = self.library.IOServiceMatching(b"AppleSMC")
+            if not matching:
+                raise RuntimeError("AppleSMC matching unavailable")
+            service = self.library.IOServiceGetMatchingService(0, matching)
+            if not service:
+                raise RuntimeError("AppleSMC service unavailable")
+            try:
+                result = self.library.IOServiceOpen(service, self.task, 0, ctypes.byref(connection))
+            finally:
+                self.library.IOObjectRelease(service)
+            if result or not connection.value:
+                raise RuntimeError("AppleSMC access unavailable")
+            request = SMCData()
+            request.key = int.from_bytes(b"PSTR", "big")
+            request.command = 9  # Read key metadata.
+            info = self.query(connection.value, request).info
+            if info.size != 4 or info.type != int.from_bytes(b"flt ", "big"):
+                raise RuntimeError("Unsupported PSTR sensor format")
+            request = SMCData()
+            request.key = int.from_bytes(b"PSTR", "big")
+            request.info.size = 4
+            request.command = 5  # Read key bytes; never send a write command.
+            data = self.query(connection.value, request)
+            value = struct.unpack("<f", bytes(data.bytes[:4]))[0]
+            # A running machine cannot draw zero watts; zero is a known missing-sensor sentinel.
+            if not math.isfinite(value) or value <= 0:
+                raise RuntimeError("Invalid PSTR sensor reading")
+            self.status = "AppleSMC PSTR / system DC power sensor"
+            return value
+        except (OSError, AttributeError, RuntimeError, TypeError, ValueError) as error:
+            self.status = f"System power unavailable: {error}"
+            return None
+        finally:
+            if connection.value:
+                self.library.IOServiceClose(connection.value)
+
+
+class ThermalReader:
+    """Public NSProcessInfo.thermalState through the native Objective-C runtime."""
+    def __init__(self):
+        self.library = None
+        self.failed = False
+
+    def load(self):
+        self.foundation = ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        library = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        library.objc_getClass.argtypes = [ctypes.c_char_p]
+        library.objc_getClass.restype = ctypes.c_void_p
+        library.sel_registerName.argtypes = [ctypes.c_char_p]
+        library.sel_registerName.restype = ctypes.c_void_p
+        self.pointer = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", library))
+        self.integer = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", library))
+        self.void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", library))
+        self.library = library
+
+    def read(self):
+        if self.failed:
+            return "unknown"
+        try:
+            if self.library is None:
+                self.load()
+            selector = self.library.sel_registerName
+            pool_class = self.library.objc_getClass(b"NSAutoreleasePool")
+            info_class = self.library.objc_getClass(b"NSProcessInfo")
+            if not pool_class or not info_class:
+                raise RuntimeError("Foundation classes unavailable")
+            pool = self.pointer(self.pointer(pool_class, selector(b"alloc")), selector(b"init"))
+            if not pool:
+                raise RuntimeError("Foundation autorelease pool unavailable")
+            try:
+                info = self.pointer(info_class, selector(b"processInfo"))
+                if not info:
+                    raise RuntimeError("Process thermal information unavailable")
+                level = self.integer(info, selector(b"thermalState"))
+                return {0: "nominal", 1: "fair", 2: "serious", 3: "critical"}.get(level, "unknown")
+            finally:
+                self.void(pool, selector(b"drain"))
+        except (OSError, AttributeError, RuntimeError, TypeError, ValueError):
+            self.failed = True
+            return "unknown"
+
+
+class SessionStats:
+    """Valid-sample means/peaks and estimated energy between power readings."""
+    def __init__(self):
+        self.values = {name: [0, 0.0, None] for name in ("cpu", "gpu", "memory")}
+        self.previous_power = None
+        self.energy = 0.0
+        self.coverage = 0.0
+        self.has_power = False
+
+    def update(self, snapshot, now=None):
+        now = time.monotonic() if now is None else now
+        for name, value in (("cpu", snapshot.cpu_percent), ("gpu", snapshot.gpu_percent),
+                            ("memory", snapshot.used if snapshot.total > 0 else None)):
+            count, mean, peak = self.values[name]
+            if value is not None and math.isfinite(value) and value >= 0:
+                count += 1
+                mean += (value - mean) / count
+                peak = max(peak, value) if peak is not None else value
+                self.values[name] = [count, mean, peak]
+            setattr(snapshot, name + "_average", mean if count else None)
+            setattr(snapshot, name + "_peak", peak)
+        power = snapshot.combined_watts
+        if power is not None and math.isfinite(power) and power >= 0:
+            self.has_power = True
+            if self.previous_power is not None:
+                before, previous = self.previous_power
+                elapsed = now - before
+                if elapsed > 0:
+                    self.energy += (previous / 2 + power / 2) * elapsed / 3600
+                    self.coverage += elapsed
+            self.previous_power = (now, power)
+        else:
+            self.previous_power = None  # Never interpolate across unavailable readings.
+        snapshot.energy_wh = self.energy if self.has_power else None
+        snapshot.energy_seconds = self.coverage
+        return snapshot
+
+
 def parse_processes(text):
     processes = []
     for line in text.splitlines():
-        fields = line.strip().split(None, 3)
-        if len(fields) != 4:
+        fields = line.strip().split(None, 4)
+        if len(fields) != 5:
             continue
         try:
-            processes.append(Process(int(fields[0]), float(fields[1]), int(fields[2]) * 1024, fields[3]))
+            processes.append(Process(int(fields[0]), float(fields[2]), int(fields[3]) * 1024, fields[4], ppid=int(fields[1])))
         except ValueError:
             continue
     return processes
@@ -509,6 +712,9 @@ class Collector:
         self.previous_swap = None
         self.cpu = CpuMeter(per_core)
         self.footprints = FootprintReader()
+        self.thermal = ThermalReader()
+        self.system_power = SystemPowerReader()
+        self.session = SessionStats()
         self.disk = DiskMeter()
         self.network = NetworkMeter(interface)
         self.task_sampling = True
@@ -626,14 +832,19 @@ class Collector:
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             pass  # Not exposed by every macOS version; never infer it from free RAM.
         try:
-            snapshot.processes = parse_processes(run(["/bin/ps", "-axo", "pid=,pcpu=,rss=,comm="]))
+            snapshot.processes = parse_processes(run(["/bin/ps", "-axo", "pid=,ppid=,pcpu=,rss=,comm="]))
             attach_task_metrics(snapshot.processes, task_metrics)
             for process in snapshot.processes:
                 process.footprint = self.footprints.read(process.pid)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             snapshot.errors.append(f"Processes: {error}")
+        snapshot.system_watts = self.system_power.read()
+        snapshot.system_power_status = self.system_power.status
+        snapshot.thermal_state = self.thermal.read()
+        snapshot.thermal_status = ("NSProcessInfo.thermalState" if snapshot.thermal_state != "unknown"
+                                   else "Thermal state unavailable")
         snapshot.timestamp = time.time()
-        return snapshot
+        return self.session.update(snapshot)
 
 
 class DemoCollector:
@@ -644,10 +855,12 @@ class DemoCollector:
         self.net_capacity = net_capacity if net_capacity is not None else 125_000_000
         self.start = time.monotonic()
         self.per_core = per_core
+        self.session = SessionStats()
 
     def sample(self):
         wave = (math.sin((time.monotonic() - self.start) / 5) + 1) / 2
-        snapshot = Snapshot(timestamp=time.time(), total=16 * GIB, used=int((10 + wave * 3) * GIB),
+        snapshot = Snapshot(timestamp=time.time(), total=16 * GIB, thermal_state="nominal",
+                            thermal_status="SIMULATED / thermal state", used=int((10 + wave * 3) * GIB),
                         cpu_percent=25 + wave * 45, cpu_user=20 + wave * 40, cpu_system=5 + wave * 5,
                         cpu_cores=[dict(core=index, **dict(cpu_percent=20 + (index * 11 + wave * 35) % 80,
                                                          cpu_user=15 + (index * 11 + wave * 35) % 80, cpu_system=5))
@@ -658,6 +871,7 @@ class DemoCollector:
                         gpu_watts=3 + 5 * wave, gpu_mhz=700 + 600 * wave,
                         cpu_watts=2 + 6 * wave, ane_watts=.1,
                         combined_watts=5.1 + 11 * wave,
+                        system_watts=12 + 20 * wave, system_power_status="SIMULATED / system power sensor",
                         disk_read_rate=(10 + 240 * wave) * 1024 ** 2,
                         disk_write_rate=(5 + 60 * (1 - wave)) * 1024 ** 2,
                         disk_status="SIMULATED / disk I/O",
@@ -677,8 +891,10 @@ class DemoCollector:
             process.net_receive_rate, process.net_send_rate = incoming * 1024 ** 2, outgoing * 1024 ** 2
             process.io_percent = capacity_percent(process.io_read_rate, process.io_write_rate, self.disk_capacity)
             process.net_percent = capacity_percent(process.net_receive_rate, process.net_send_rate, self.net_capacity, duplex=True)
+        for process, parent in zip(snapshot.processes, (1, 1234, 1, 1)):
+            process.ppid = parent
         snapshot.process_status = "SIMULATED / " + traffic_status(snapshot)
-        return snapshot
+        return self.session.update(snapshot)
 
 
 class Sampler:
@@ -698,6 +914,7 @@ class Sampler:
                 self.snapshot = self.collector.sample()
                 self.error = None
             except Exception as error:
+                self.collector.session.previous_power = None
                 self.error = str(error)
             self.stop.wait(max(0, self.interval - (time.monotonic() - started)))
 
@@ -734,6 +951,81 @@ def selected_processes(snapshot, sort, active_only, query):
             result = getattr(process, attribute)
         return result if result is not None else -1
     return sorted(processes, key=value, reverse=True)
+
+
+def process_rows(snapshot, sort, active_only, query, tree=False, unicode=True):
+    ordered = selected_processes(snapshot, sort, active_only, query)
+    if not tree:
+        return [(process, "") for process in ordered]
+    by_pid = {process.pid: process for process in ordered}
+    children = {}
+    roots = []
+    for process in ordered:
+        if process.ppid in by_pid and process.ppid != process.pid:
+            children.setdefault(process.ppid, []).append(process)
+        else:
+            roots.append(process)
+    rows, visited = [], set()
+    # The second pass covers malformed/cyclic ancestry without losing rows.
+    for root in roots + ordered:
+        stack = [(root, "", True, 0)]
+        while stack:
+            process, prefix, last, depth = stack.pop()
+            if process.pid in visited:
+                continue
+            visited.add(process.pid)
+            branch = ("└─ " if last else "├─ ") if unicode else ("`- " if last else "|- ")
+            display = prefix + branch if depth else ""
+            rows.append((process, display))
+            extension = ("   " if last else "│  ") if unicode else ("   " if last else "|  ")
+            next_prefix = (prefix + extension if depth else "")
+            if len(next_prefix) > 24:
+                next_prefix = ("… " if unicode else "..") + next_prefix[-21:]
+            siblings = children.get(process.pid, [])
+            for index in range(len(siblings) - 1, -1, -1):
+                stack.append((siblings[index], next_prefix, index == len(siblings) - 1, depth + 1))
+    return rows
+
+
+def utilization_heading(value, average, peak, width, label):
+    full = f"{percent(value)} {label} | Avg {percent(average)} / Peak {percent(peak)}"
+    return full if len(full) <= width else f"{percent(value)} Avg{percent(average)} Peak{percent(peak)}"
+
+
+def memory_heading(snapshot, width):
+    def amount(value):
+        return "N/A" if value is None else f"{value / GIB:.1f}G"
+    stats = f"Avg{amount(snapshot.memory_average)} Peak{amount(snapshot.memory_peak)}"
+    full = f"{snapshot.used / GIB:.1f} / {snapshot.total / GIB:.1f} GiB USED | Pressure {snapshot.pressure.upper()} | {stats}"
+    compact = f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G USED | Pressure {snapshot.pressure.upper()} | {stats}"
+    for candidate in (full, compact):
+        if len(candidate) <= width:
+            return candidate, False
+    return f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G {stats}", True
+
+
+def component_power_fragments(snapshot, width):
+    readings = (snapshot.cpu_watts, snapshot.gpu_watts, snapshot.ane_watts)
+    styles = (("CPU ", "  GPU ", "  Neural Engine ", False),
+              ("CPU ", " GPU ", " Neural Engine ", True),
+              ("CPU ", " GPU ", " ANE ", True),
+              ("CPU", " GPU", " ANE", True))
+    for first, second, third, compact in styles:
+        fragments = [(label + (watts(value).replace(" ", "") if compact else watts(value)), color)
+                     for label, value, color in zip((first, second, third), readings, (2, 1, 5))]
+        if sum(len(text) for text, color in fragments) <= width:
+            return fragments
+    return fragments
+
+
+def power_heading(snapshot, peak, width):
+    energy = "N/A" if snapshot.energy_wh is None else f"{snapshot.energy_wh:.3f}Wh"
+    total = watts(snapshot.combined_watts)
+    maximum = watts(peak).replace(" ", "")
+    candidates = (f"{total} CPU + GPU + ANE [Peak {maximum}] [Energy {energy}]",
+                  f"{total.replace(' ', '')} CPU+GPU+ANE [Peak {maximum}] E{energy}",
+                  f"{total.replace(' ', '')} [Peak {maximum}] E{energy}")
+    return next((value for value in candidates if len(value) <= width), candidates[-1])
 
 
 def bar(value, width=30):
@@ -869,6 +1161,8 @@ def screen(stdscr, sampler, args):
     last_timestamp = None
     sort, active_only = args.sort, args.active_only
     show_per_core = args.per_core
+    show_tree = args.tree
+    show_thermal = not args.no_thermal
     offset = 0
     first_process_row = 26
     while True:
@@ -952,13 +1246,16 @@ def screen(stdscr, sampler, args):
             stale = age > max(5, args.interval * 3)
             stamp = datetime.datetime.fromtimestamp(snapshot.timestamp).strftime("%H:%M:%S")
             put(1, f" {stamp}  /  refresh {args.interval:g}s  /  sample age {age:.1f}s{'  STALE' if stale else ''}", 3 if stale else 0)
+            thermal_color = {"nominal": 2, "fair": 3, "serious": 6, "critical": 4}.get(snapshot.thermal_state, 7)
+            if show_thermal:
+                put(2, f" Thermal {snapshot.thermal_state.upper() if snapshot.thermal_state != 'unknown' else 'N/A'}", thermal_color)
             left = (width - 3) // 2
             right = width - 3 - left
             pressure_color = {"normal": 2, "warning": 3, "critical": 4}.get(snapshot.pressure, 3)
             graph_width = max(6, min(left, right) - 12)
 
             core_rows = math.ceil(len(snapshot.cpu_cores) / 2) if show_per_core else 0
-            cpu_height = max(7, 4 + core_rows)
+            cpu_height = max(6, 4 + core_rows)
             ram_top = 3 + cpu_height
             details = memory_details(snapshot, left - 4)
             swap_width, swap_percent, swap_suffix, swap_below = swap_layout(snapshot, left - 4)
@@ -976,7 +1273,7 @@ def screen(stdscr, sampler, args):
                 continue
 
             cpu = panel(3, 0, left, "CPU / PER CORE" if show_per_core else "CPU", 2, panel_height=cpu_height)
-            cpu(1, f"{percent(snapshot.cpu_percent)}  BUSY", True)
+            cpu(1, utilization_heading(snapshot.cpu_percent, snapshot.cpu_average, snapshot.cpu_peak, left - 4, "BUSY"), True)
             meter(5, 2, left - 14, [(snapshot.cpu_user, 2), (snapshot.cpu_system, 4)], snapshot.cpu_percent)
             if show_per_core and snapshot.cpu_cores:
                 cell_width = (left - 4) // 2
@@ -992,25 +1289,25 @@ def screen(stdscr, sampler, args):
             else:
                 colored_text(6, 2, [(f"User {percent(snapshot.cpu_user)}", 2),
                                     (f"  System {percent(snapshot.cpu_system)}", 4)], left - 4)
-                cpu(4, f"Power {watts(snapshot.cpu_watts)}  / all cores", tint=0)
                 if show_per_core:
-                    cpu(5, "Per-core counters unavailable", tint=3)
+                    cpu(4, "Per-core counters unavailable", tint=3)
                 else:
-                    trend(8, 2, "cpu", graph_width + 6)
+                    trend(7, 2, "cpu", graph_width + 6)
 
-            gpu = panel(3, left + 2, right, "GPU", 1, panel_height=cpu_height)
-            gpu(1, f"{percent(snapshot.gpu_percent)}  ACTIVE", True)
+            gpu = panel(3, left + 2, right, "GPU", 1, panel_height=6)
+            gpu(1, utilization_heading(snapshot.gpu_percent, snapshot.gpu_average, snapshot.gpu_peak, right - 4, "ACTIVE"), True)
             meter(5, left + 4, right - 14, [(snapshot.gpu_percent, 2)], snapshot.gpu_percent, gradient=gpu_color)
             frequency = "N/A" if snapshot.gpu_mhz is None else f"{snapshot.gpu_mhz:.0f} MHz"
             gpu(3, f"Frequency {frequency}", tint=0)
-            gpu(4, f"Power {watts(snapshot.gpu_watts)}  / system-wide", tint=0)
-            trend(8, left + 4, "gpu", graph_width + 6)
+            trend(7, left + 4, "gpu", graph_width + 6)
 
-            ram = panel(ram_top, 0, left, "RAM / UNIFIED", pressure_color, panel_height=ram_height)
-            heading = (f"{snapshot.used / GIB:.1f} / {snapshot.total / GIB:.1f} GiB USED" if snapshot.total else "N/A")
-            heading += f" | Pressure {snapshot.pressure.upper()}"
-            if len(heading) > left - 4:
-                heading = f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G USED | Pressure {snapshot.pressure.upper()}"
+            heading, pressure_in_title = memory_heading(snapshot, left - 4)
+            ram_title = "RAM / UNIFIED" + (f" | Pressure {snapshot.pressure.upper()}" if pressure_in_title else "")
+            if len(ram_title) > left - 6:
+                ram_title = ram_title.replace(" | ", "|")
+            if len(ram_title) > left - 6:
+                ram_title = f"RAM | Pressure {snapshot.pressure.upper()}"
+            ram = panel(ram_top, 0, left, ram_title, pressure_color, panel_height=ram_height)
             ram(1, heading, True)
             apps = max(0, snapshot.used - snapshot.wired - snapshot.compressed)
             meter(ram_top + 2, 2, left - 14, [(apps, 2), (snapshot.wired, 3), (snapshot.compressed, 5)],
@@ -1026,13 +1323,10 @@ def screen(stdscr, sampler, args):
 
             power = panel(ram_top, left + 2, right, "POWER / CHIP ESTIMATE", 5, panel_height=ram_height)
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
-            headline = f"{watts(snapshot.combined_watts)} CPU + GPU + ANE [Peak {watts(observed_peak).replace(' ', '')}]"
-            if len(headline) > right - 4:
-                headline = f"{watts(snapshot.combined_watts).replace(' ', '')} CPU+GPU+ANE [Peak {watts(observed_peak).replace(' ', '')}]"
+            headline = power_heading(snapshot, observed_peak, right - 4)
             power(1, headline, True)
-            colored_text(ram_top + 2, left + 4, [(f"CPU {watts(snapshot.cpu_watts)}", 2),
-                                       (f"  GPU {watts(snapshot.gpu_watts)}", 1)], right - 4)
-            power(3, f"Neural Engine {watts(snapshot.ane_watts)}", tint=5)
+            colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4), right - 4)
+            power(3, f"Total system power {watts(snapshot.system_watts)}", tint=0)
             ceiling = power_ceiling(history["power"], args.max_power)
             components = [(snapshot.cpu_watts, 2), (snapshot.gpu_watts, 1), (snapshot.ane_watts, 5)]
             component_total = sum(value for value, _ in components if value is not None)
@@ -1052,7 +1346,8 @@ def screen(stdscr, sampler, args):
             # Keep sampler failures visible without replacing the memory status.
             if snapshot.gpu_percent is None or snapshot.combined_watts is None:
                 message = snapshot.power_status if snapshot.combined_watts is None else snapshot.gpu_status
-                put(2, " " + message, 3)
+                thermal = f"Thermal {snapshot.thermal_state.upper()} | " if show_thermal else ""
+                put(2, " " + thermal + message, 3)
 
             first_process_row = io_top + 8
             expanded = height >= first_process_row + 4
@@ -1080,13 +1375,13 @@ def screen(stdscr, sampler, args):
             io_panel(0, left, "DISK I/O", "read", "write", "Read", "Write", snapshot.disk_status)
             io_panel(left + 2, right, "NET I/O", "receive", "send", "Recv", "Send", snapshot.network_status)
             if expanded:
-                put(first_process_row - 2, f" PROCESSES  /  {sort}  /  {'active' if active_only else 'all'}  /  {args.filter or 'no filter'}", 1, True)
+                put(first_process_row - 2, f" PROCESSES  /  {sort}  /  {'active' if active_only else 'all'}  /  {'tree' if show_tree else 'flat'}  /  {args.filter or 'no filter'}", 1, True)
                 io_label, net_label = traffic_labels(snapshot)
                 put(first_process_row - 1, f"{'PID':>9} {'CPU%':>6} {io_label:>6} {net_label:>6} {'RSS GiB':>8} {'Foot GiB':>8}  COMMAND", 0, True)
-            rows = selected_processes(snapshot, sort, active_only, args.filter)
+            rows = process_rows(snapshot, sort, active_only, args.filter, show_tree, unicode)
             count = max(0, height - first_process_row - 3) if expanded else 0
             offset = min(offset, max(0, len(rows) - count))
-            for index, process in enumerate(rows[offset:offset + count], first_process_row):
+            for index, (process, prefix) in enumerate(rows[offset:offset + count], first_process_row):
                 marker = "*" if is_active(process) else " "
                 put(index, f" {marker}{process.pid:7d}", 7)
                 put(index, f"{process.cpu:6.1f}", load_color(process.cpu), col=10)
@@ -1098,18 +1393,18 @@ def screen(stdscr, sampler, args):
                 put(index, f"{process.rss / GIB:8.2f}", 1, col=31)
                 footprint = "N/A" if process.footprint is None else f"{process.footprint / GIB:.2f}"
                 put(index, f"{footprint:>8}", 5, col=40)
-                put(index, process.command, 8 if marker == "*" else 0, col=50)
+                put(index, prefix + process.command, 8 if marker == "*" else 0, col=50)
             if not rows and expanded:
                 put(first_process_row, " No matching processes")
             notice = "; ".join(snapshot.errors) or sampler.error or snapshot.process_status
             if expanded:
                 put(height - 3, f" {notice}", 3 if snapshot.errors or sampler.error else 0)
-                put(height - 2, " Power = estimated CPU + GPU + ANE consumption; excludes other system power.")
+                put(height - 2, " Graph + energy = CPU + GPU + ANE estimates; system sensor is separate.")
             elif height - 2 > io_top + 3:
                 put(height - 2, f" {notice}" if snapshot.errors or sampler.error else
                     f" Enlarge to {first_process_row + 4} rows for processes. Power shows chip estimates.",
                     3 if snapshot.errors or sampler.error else 7)
-        put(height - 1, " q quit | 1 CPU cores | m RSS f foot c CPU i IO n Net | a active | arrows", 1)
+        put(height - 1, " q quit | 1 CPU cores | t tree h heat | m/f/c/i/n sort | a active | arrows", 1)
         stdscr.refresh()
         key = stdscr.getch()
         if key in (ord("q"), ord("Q"), 27):
@@ -1118,6 +1413,10 @@ def screen(stdscr, sampler, args):
             sort, offset = {ord("m"): "memory", ord("f"): "footprint", ord("c"): "cpu", ord("i"): "io", ord("n"): "net"}[key], 0
         elif key == ord("1"):
             show_per_core, offset = not show_per_core, 0
+        elif key == ord("t"):
+            show_tree, offset = not show_tree, 0
+        elif key == ord("h"):
+            show_thermal = not show_thermal
         elif key == ord("a"):
             active_only, offset = not active_only, 0
         elif key in (curses.KEY_DOWN, curses.KEY_NPAGE):
@@ -1129,11 +1428,14 @@ def screen(stdscr, sampler, args):
 def print_snapshot(snapshot, args):
     if args.json:
         record = asdict(snapshot)
-        record["processes"] = [asdict(p) for p in selected_processes(snapshot, args.sort, args.active_only, args.filter)]
+        record["processes"] = [dict(asdict(process), tree_prefix=prefix) for process, prefix in
+                               process_rows(snapshot, args.sort, args.active_only, args.filter, args.tree)]
         record["simulated"] = args.demo
         print(json.dumps(record), flush=True)
         return
     print(f"{'SIMULATED | ' if args.demo else ''}RAM {gib(snapshot.used)} / {gib(snapshot.total)} | pressure {snapshot.pressure}")
+    if not args.no_thermal:
+        print(f"Thermal {snapshot.thermal_state.upper()}")
     print(f"CPU {percent(snapshot.cpu_percent)} | user {percent(snapshot.cpu_user)} | system {percent(snapshot.cpu_system)}")
     print(f"Compressed {gib(snapshot.compressed)} | swap {gib(snapshot.swap_used)} | swap in {rate(snapshot.swap_in_rate)} out {rate(snapshot.swap_out_rate)}")
     print(f"GPU {bar(snapshot.gpu_percent)} | {snapshot.gpu_status}")
@@ -1141,6 +1443,11 @@ def print_snapshot(snapshot, args):
     frequency = "N/A" if snapshot.gpu_mhz is None else f"{snapshot.gpu_mhz:.0f} MHz"
     print(f"GPU power {power} | active frequency {frequency}")
     print(f"Chip power {watts(snapshot.combined_watts)} | CPU {watts(snapshot.cpu_watts)} | GPU {watts(snapshot.gpu_watts)} | ANE {watts(snapshot.ane_watts)}")
+    print(f"Total system power {watts(snapshot.system_watts)}")
+    print(f"Session CPU Avg {percent(snapshot.cpu_average)} / Peak {percent(snapshot.cpu_peak)} | "
+          f"GPU Avg {percent(snapshot.gpu_average)} / Peak {percent(snapshot.gpu_peak)}")
+    print(f"Session memory Avg {gib(snapshot.memory_average)} / Peak {gib(snapshot.memory_peak)} | "
+          f"chip energy {'N/A' if snapshot.energy_wh is None else f'{snapshot.energy_wh:.3f} Wh'}")
     print(clean(snapshot.power_status))
     print(f"Disk I/O read {rate(snapshot.disk_read_rate)} | write {rate(snapshot.disk_write_rate)}")
     print(clean(snapshot.disk_status))
@@ -1151,13 +1458,13 @@ def print_snapshot(snapshot, args):
             print(f"CPU {core['core']:02d} {bar(core['cpu_percent'])}")
     io_label, net_label = traffic_labels(snapshot)
     print(f"    PID    CPU% {io_label:>6} {net_label:>6}   RSS GiB  Foot GiB  COMMAND (* active)")
-    for process in selected_processes(snapshot, args.sort, args.active_only, args.filter)[:args.limit]:
+    for process, prefix in process_rows(snapshot, args.sort, args.active_only, args.filter, args.tree)[:args.limit]:
         marker = "*" if is_active(process) else " "
         columns = " ".join(f"{'N/A' if value is None else f'{value:.1f}':>6}"
                            for value in (process_traffic(process, "io", snapshot.disk_capacity_rate),
                                          process_traffic(process, "net", snapshot.network_capacity_rate)))
         footprint = "N/A" if process.footprint is None else f"{process.footprint / GIB:.2f}"
-        print(clean(f"{marker}{process.pid:7d} {process.cpu:7.1f} {columns} {process.rss / GIB:9.2f} {footprint:>9}  {process.command}"))
+        print(clean(f"{marker}{process.pid:7d} {process.cpu:7.1f} {columns} {process.rss / GIB:9.2f} {footprint:>9}  {prefix}{process.command}"))
     print(clean(snapshot.process_status))
     for error in snapshot.errors:
         print(clean(f"Warning: {error}"))
@@ -1174,6 +1481,8 @@ def arguments(argv=None):
                         help="full-duplex network capacity reference in Mbps for process Net%%; otherwise detect Ethernet")
     parser.add_argument("--no-gpu", action="store_true", help="skip privileged GPU, power, and per-process traffic sampling")
     parser.add_argument("--active-only", action="store_true", help="show processes with nonzero reported CPU/GPU/I/O/network activity")
+    parser.add_argument("--tree", action="store_true", help="start with the process tree (t toggles)")
+    parser.add_argument("--no-thermal", action="store_true", help="hide thermal status in the interface (h toggles)")
     parser.add_argument("--per-core", action="store_true", help="show individual CPU core meters")
     parser.add_argument("--filter", default="", help="case-insensitive substring of executable path")
     parser.add_argument("--interface", default="", help="network interface to monitor (default: all en* Ethernet/Wi-Fi)")

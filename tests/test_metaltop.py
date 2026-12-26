@@ -251,7 +251,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual([app.gpu_color(v) for v in (0, 50, 64.9, 65, 100, None)], [2, 2, 2, 4, 4, 7])
 
     def test_processes_allow_spaces_in_paths_and_multicore_cpu(self):
-        rows = app.parse_processes(" 123 241.5 1048576 /Applications/LM Studio.app/Contents/MacOS/LM Studio\ninvalid\n")
+        rows = app.parse_processes(" 123 1 241.5 1048576 /Applications/LM Studio.app/Contents/MacOS/LM Studio\ninvalid\n")
         self.assertEqual(rows[0].rss, app.GIB)
         self.assertEqual(rows[0].cpu, 241.5)
         snapshot = app.Snapshot(processes=rows + [app.Process(2, 1, 2 * app.GIB, "/bin/zsh")])
@@ -298,6 +298,183 @@ class CpuMeterTests(unittest.TestCase):
             meter.start()
             self.assertEqual(meter.finish()["cpu_percent"], 50)
         self.assertAlmostEqual(sleep.call_args.args[0], .08)
+
+
+class SystemPowerTests(unittest.TestCase):
+    def reader(self, value=22.5, size=4, type_code=b"flt ", error_command=None):
+        reader = app.SystemPowerReader()
+        reader.task = 1
+        library = Mock()
+        library.IOServiceMatching.return_value = 10
+        library.IOServiceGetMatchingService.return_value = 11
+        def open_service(service, task, kind, output):
+            app.ctypes.cast(output, app.ctypes.POINTER(app.ctypes.c_uint32)).contents.value = 12
+            return 0
+        library.IOServiceOpen.side_effect = open_service
+        self.commands = []
+        def query(connection, selector, request, request_size, response, response_size):
+            self.assertEqual(selector, 2)
+            self.assertEqual(request_size, 80)
+            incoming = app.ctypes.cast(request, app.ctypes.POINTER(app.SMCData)).contents
+            output = app.ctypes.cast(response, app.ctypes.POINTER(app.SMCData)).contents
+            self.assertEqual(incoming.key, int.from_bytes(b"PSTR", "big"))
+            self.commands.append(incoming.command)
+            if incoming.command == error_command:
+                output.result = 132
+            elif incoming.command == 9:
+                output.info.size, output.info.type = size, int.from_bytes(type_code, "big")
+            elif incoming.command == 5:
+                self.assertEqual(incoming.info.size, 4)
+                output.bytes[:4] = app.struct.pack("<f", value)
+            else:
+                self.fail("Unexpected SMC operation (must be metadata/read only)")
+            return 0
+        library.IOConnectCallStructMethod.side_effect = query
+        reader.library = library
+        return reader
+
+    def test_smc_message_layout_and_real_buffer_read(self):
+        self.assertEqual(app.ctypes.sizeof(app.SMCData), 80)
+        self.assertEqual(app.SMCData.info.offset, 28)
+        self.assertEqual(app.SMCData.command.offset, 42)
+        self.assertEqual(app.SMCData.bytes.offset, 48)
+        reader = self.reader()
+        self.assertEqual(reader.read(), 22.5)
+        self.assertEqual(self.commands, [9, 5])
+        self.assertIn("PSTR", reader.status)
+        reader.library.IOObjectRelease.assert_called_once_with(11)
+        reader.library.IOServiceClose.assert_called_once_with(12)
+
+    def test_unavailable_invalid_and_unknown_sensor_data_never_fall_back_to_chip_power(self):
+        for kwargs in (dict(value=0), dict(value=-1), dict(value=float("nan")), dict(value=float("inf")),
+                       dict(size=8), dict(type_code=b"ioft"), dict(error_command=9), dict(error_command=5)):
+            with self.subTest(kwargs=kwargs):
+                reader = self.reader(**kwargs)
+                self.assertIsNone(reader.read())
+                self.assertIn("unavailable", reader.status.lower())
+                reader.library.IOServiceClose.assert_called_once_with(12)
+                self.assertTrue(all(command in (9, 5) for command in self.commands))
+
+    def test_smc_open_failure_releases_service_without_leaking_connection(self):
+        reader = self.reader()
+        reader.library.IOServiceOpen.side_effect = None
+        reader.library.IOServiceOpen.return_value = 1
+        self.assertIsNone(reader.read())
+        reader.library.IOObjectRelease.assert_called_once_with(11)
+        reader.library.IOServiceClose.assert_not_called()
+        reader.library.IOConnectCallStructMethod.assert_not_called()
+
+    def test_smc_library_unavailable_is_cached(self):
+        reader = app.SystemPowerReader()
+        with patch.object(reader, "load", side_effect=OSError("framework unavailable")) as load:
+            self.assertIsNone(reader.read())
+            self.assertIsNone(reader.read())
+        load.assert_called_once()
+
+    def test_short_driver_response_is_unavailable_and_connection_is_closed(self):
+        reader = self.reader()
+        def short_response(connection, selector, request, request_size, response, size):
+            app.ctypes.cast(size, app.ctypes.POINTER(app.ctypes.c_size_t)).contents.value = 4
+            return 0
+        reader.library.IOConnectCallStructMethod.side_effect = short_response
+        self.assertIsNone(reader.read())
+        reader.library.IOServiceClose.assert_called_once_with(12)
+
+    def test_component_row_keeps_all_three_values_within_narrow_panel(self):
+        snapshot = app.Snapshot(cpu_watts=100, gpu_watts=100, ane_watts=100)
+        for width in (32, 43, 66):
+            fragments = app.component_power_fragments(snapshot, width)
+            line = "".join(text for text, color in fragments)
+            self.assertLessEqual(len(line), width)
+            self.assertIn("CPU", line)
+            self.assertIn("GPU", line)
+            self.assertTrue("ANE" in line or "Neural Engine" in line)
+            self.assertEqual(line.count("100.00"), 3)
+            self.assertEqual([color for text, color in fragments], [2, 1, 5])
+
+
+class SessionAndThermalTests(unittest.TestCase):
+    def test_session_means_and_peaks_ignore_unknowns_and_outlive_graph_history(self):
+        session = app.SessionStats()
+        first = session.update(app.Snapshot(cpu_percent=0, gpu_percent=20, total=24 * app.GIB, used=2 * app.GIB), 0)
+        self.assertEqual(first.cpu_average, 0)
+        last = session.update(app.Snapshot(cpu_percent=100, gpu_percent=None, total=24 * app.GIB, used=4 * app.GIB), 1)
+        self.assertEqual(last.cpu_average, 50)
+        self.assertEqual(last.gpu_average, 20)
+        self.assertEqual(last.memory_average, 3 * app.GIB)
+        self.assertEqual(last.memory_peak, 4 * app.GIB)
+        for now in range(2, 102):
+            last = session.update(app.Snapshot(cpu_percent=0, gpu_percent=0), now)
+        self.assertEqual(last.cpu_peak, 100)
+        self.assertEqual(last.gpu_peak, 20)
+        self.assertAlmostEqual(last.cpu_average, 100 / 102)
+        self.assertEqual(last.memory_average, 3 * app.GIB)
+        invalid = session.update(app.Snapshot(cpu_percent=float("nan"), gpu_percent=-1), 102)
+        self.assertEqual(invalid.cpu_average, last.cpu_average)
+        self.assertEqual(invalid.gpu_average, last.gpu_average)
+        self.assertIsNone(invalid.energy_wh)
+
+    def test_energy_uses_monotonic_time_trapezoids_and_skips_missing_intervals(self):
+        session = app.SessionStats()
+        self.assertEqual(session.update(app.Snapshot(combined_watts=10), 0).energy_wh, 0)
+        second = session.update(app.Snapshot(combined_watts=30), 3600)
+        self.assertEqual(second.energy_wh, 20)
+        self.assertEqual(second.energy_seconds, 3600)
+        self.assertEqual(session.update(app.Snapshot(), 4000).energy_wh, 20)
+        self.assertEqual(session.update(app.Snapshot(combined_watts=20), 5000).energy_wh, 20)
+        last = session.update(app.Snapshot(combined_watts=20), 6800)
+        self.assertEqual(last.energy_wh, 30)
+        self.assertEqual(last.energy_seconds, 5400)
+        self.assertEqual(session.update(app.Snapshot(combined_watts=float("inf")), 7000).energy_wh, 30)
+
+    def test_thermal_reader_maps_native_states_and_drains_autorelease_pool(self):
+        reader = app.ThermalReader()
+        reader.library = SimpleNamespace(objc_getClass=lambda name: {b"NSAutoreleasePool": 10, b"NSProcessInfo": 20}[name],
+                                         sel_registerName=lambda name: name)
+        handles = {(10, b"alloc"): 30, (30, b"init"): 40, (20, b"processInfo"): 50}
+        reader.pointer = lambda receiver, selector: handles[receiver, selector]
+        reader.void = Mock()
+        for level, state in ((0, "nominal"), (1, "fair"), (2, "serious"), (3, "critical"), (99, "unknown")):
+            reader.integer = Mock(return_value=level)
+            self.assertEqual(reader.read(), state)
+            reader.integer.assert_called_once_with(50, b"thermalState")
+            reader.void.assert_called_with(40, b"drain")
+        reader.integer.side_effect = RuntimeError("state unavailable")
+        self.assertEqual(reader.read(), "unknown")
+        reader.void.assert_called_with(40, b"drain")
+
+    def test_thermal_binding_failure_is_unknown_and_cached(self):
+        reader = app.ThermalReader()
+        with patch.object(reader, "load", side_effect=OSError("framework unavailable")) as load:
+            self.assertEqual(reader.read(), "unknown")
+            self.assertEqual(reader.read(), "unknown")
+        load.assert_called_once()
+
+    def test_process_tree_preserves_ancestry_sibling_order_and_individual_metrics(self):
+        rows = [app.Process(10, 5, 100, "/parent", ppid=1),
+                app.Process(11, 99, 200, "/child", ppid=10),
+                app.Process(12, 10, 50, "/child2", ppid=10),
+                app.Process(13, 1, 25, "/grandchild", ppid=11),
+                app.Process(20, 50, 500, "/other", ppid=1)]
+        snapshot = app.Snapshot(processes=rows)
+        result = app.process_rows(snapshot, "cpu", False, "", True)
+        self.assertEqual([process.pid for process, prefix in result], [20, 10, 11, 13, 12])
+        self.assertEqual([prefix for process, prefix in result], ["", "", "├─ ", "│  └─ ", "└─ "])
+        self.assertEqual(rows[0].rss, 100)
+        self.assertEqual(rows[0].cpu, 5)
+        self.assertEqual(app.process_rows(snapshot, "cpu", False, "child", True)[0][0].pid, 11)
+        self.assertEqual(app.process_rows(snapshot, "cpu", False, "child", True)[0][1], "")
+        self.assertIn("|- ", [prefix for process, prefix in app.process_rows(snapshot, "cpu", False, "", True, False)])
+        flat = app.process_rows(snapshot, "cpu", False, "", False)
+        self.assertEqual(flat[0][0].pid, 11)
+        self.assertTrue(all(prefix == "" for process, prefix in flat))
+
+    def test_process_tree_handles_cycles_self_parent_and_missing_parents(self):
+        rows = [app.Process(1, 0, 0, "/a", ppid=2), app.Process(2, 0, 0, "/b", ppid=1),
+                app.Process(3, 0, 0, "/c", ppid=3), app.Process(4, 0, 0, "/d", ppid=99)]
+        result = app.process_rows(app.Snapshot(processes=rows), "cpu", False, "", True)
+        self.assertEqual(len(result), 4)
+        self.assertEqual({process.pid for process, prefix in result}, {1, 2, 3, 4})
 
 
 class FootprintTests(unittest.TestCase):
@@ -431,7 +608,7 @@ class CollectorTests(unittest.TestCase):
         if key == "kern.memorystatus_vm_pressure_level":
             return "2"
         if command[0] == "/bin/ps":
-            return "123 125.0 1048576 /usr/local/bin/ollama"
+            return "123 1 125.0 1048576 /usr/local/bin/ollama"
         raise RuntimeError("sudo: a password is required")
 
     def test_network_capacity_refreshes_and_manual_reference_skips_detection(self):
@@ -465,7 +642,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(snapshot.processes[0].footprint, 2 * app.GIB)
 
     def test_swap_rates_use_elapsed_time_not_requested_interval(self):
-        with patch.object(app, "run", side_effect=self.command), patch.object(app.time, "monotonic", side_effect=[10, 12]):
+        with patch.object(app, "run", side_effect=self.command), patch.object(app.time, "monotonic", side_effect=[10, 10, 12, 12]):
             collector = app.Collector(1, no_gpu=True)
             first = collector.sample()
             collector.previous_swap = (10, 10, 30)
@@ -590,6 +767,20 @@ class CliTests(unittest.TestCase):
         self.assertGreater(record["cpu_percent"], 0)
         self.assertAlmostEqual(record["combined_watts"], record["cpu_watts"] + record["gpu_watts"] + record["ane_watts"])
 
+    def test_demo_tree_json_contains_parent_ids_and_session_metrics(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["--demo", "--once", "--json", "--tree", "--sort", "net"]), 0)
+        record = json.loads(output.getvalue())
+        self.assertEqual(record["thermal_state"], "nominal")
+        self.assertEqual(record["cpu_average"], record["cpu_percent"])
+        self.assertEqual(record["gpu_peak"], record["gpu_percent"])
+        self.assertEqual(record["memory_peak"], record["used"])
+        self.assertEqual(record["energy_wh"], 0)
+        self.assertEqual(record["processes"][0]["pid"], 1234)
+        self.assertEqual(record["processes"][1]["ppid"], 1234)
+        self.assertEqual(record["processes"][1]["tree_prefix"], "└─ ")
+
     def test_bad_intervals(self):
         for value in ("nan", "inf", "0", "-1", "61"):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -618,6 +809,67 @@ class DashboardTests(unittest.TestCase):
             for index, char in enumerate(text[:limit]):
                 self.lines[row][col + index] = char
 
+
+    def test_system_power_row_and_compact_cpu_gpu_panels(self):
+        for width in (76, 100, 144):
+            for system_watts in (None, 22.5):
+                with self.subTest(width=width, system_watts=system_watts):
+                    collector = app.DemoCollector()
+                    snapshot = collector.sample()
+                    snapshot.system_watts = system_watts
+                    terminal = self.Terminal(32, width)
+                    with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+                        app.screen(terminal, SimpleNamespace(collector=collector, snapshot=snapshot, error=None), app.arguments(["--demo"]))
+                    left = (width - 3) // 2
+                    components = "".join(terminal.lines[11][left + 2:])
+                    system = "".join(terminal.lines[12][left + 2:])
+                    self.assertIn("CPU", components)
+                    self.assertIn("GPU", components)
+                    self.assertIn("0.10W", components.replace(" ", ""))
+                    self.assertIn("Total system power " + ("N/A" if system_watts is None else "22.50 W"), system)
+                    for start, end in ((0, left), (left + 2, width - 1)):
+                        self.assertIn("Trend", "".join(terminal.lines[7][start:end]))
+                        self.assertIn("╰", "".join(terminal.lines[8][start:end]))
+
+    def test_tree_and_thermal_toggles_with_session_headings(self):
+        collector = app.DemoCollector(per_core=True)
+        sampler = SimpleNamespace(collector=collector, snapshot=collector.sample(), error=None)
+        terminal = self.Terminal(36, 144)
+        frames = []
+        terminal.erase = lambda: setattr(terminal, "lines", [[" "] * terminal.width for _ in range(terminal.height)])
+        terminal.refresh = lambda: frames.append("\n".join("".join(line) for line in terminal.lines))
+        keys = iter((ord("t"), ord("h"), ord("t"), ord("h"), ord("q")))
+        terminal.getch = lambda: next(keys)
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, sampler, app.arguments(["--demo"]))
+        self.assertNotIn("└─ /usr/bin/python3", frames[0])
+        self.assertIn("└─ /usr/bin/python3", frames[1])
+        self.assertIn("Thermal NOMINAL", frames[1])
+        self.assertNotIn("Thermal NOMINAL", frames[2])
+        self.assertNotIn("└─ /usr/bin/python3", frames[3])
+        self.assertIn("Thermal NOMINAL", frames[4])
+        self.assertIn("Avg", frames[0])
+        self.assertIn("[Energy 0.000Wh]", frames[0])
+        self.assertNotIn("/ system-wide", frames[0])
+        self.assertNotIn("/ all cores", frames[0])
+
+    def test_panel_headings_keep_session_values_at_supported_widths(self):
+        snapshot = app.SessionStats().update(app.Snapshot(cpu_percent=100, gpu_percent=100,
+            total=24 * app.GIB, used=20 * app.GIB, pressure="critical", combined_watts=25), 0)
+        for width in (32, 43, 74):
+            for label, value, average, peak in (("BUSY", snapshot.cpu_percent, snapshot.cpu_average, snapshot.cpu_peak),
+                                               ("ACTIVE", snapshot.gpu_percent, snapshot.gpu_average, snapshot.gpu_peak)):
+                heading = app.utilization_heading(value, average, peak, width, label)
+                self.assertLessEqual(len(heading), width)
+                self.assertIn("Avg", heading)
+                self.assertIn("Peak", heading)
+            memory, pressure_title = app.memory_heading(snapshot, width)
+            self.assertLessEqual(len(memory), width)
+            self.assertIn("Avg20.0G", memory)
+            self.assertIn("Peak20.0G", memory)
+            power = app.power_heading(snapshot, 30, width)
+            self.assertLessEqual(len(power), width)
+            self.assertLess(power.index("[Peak"), power.index("0.000Wh"))
 
     def test_one_key_toggles_cpu_view_in_both_directions(self):
         collector = app.DemoCollector(per_core=True)
@@ -694,13 +946,23 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("CPU / PER CORE", output)
         self.assertIn("100%", output)
         self.assertIn("[Peak ", "".join(terminal.lines[12]))
-        self.assertIn("Pressure NORMAL", "".join(terminal.lines[12]))
+        self.assertIn("Pressure NORMAL", "".join(terminal.lines[11]))
         self.assertIn("DISK I/O", output)
         self.assertIn("NET I/O", output)
         self.assertNotIn("Resize terminal", output)
         for index in range(8):
             row, col = 6 + index // 2, 2 + (index % 2) * 16
             self.assertEqual("".join(terminal.lines[row][col:col + 2]), f"{index:02d}")
+
+    def test_critical_pressure_is_not_truncated_on_narrow_terminal(self):
+        collector = app.DemoCollector()
+        snapshot = collector.sample()
+        snapshot.pressure = "critical"
+        terminal = self.Terminal(24, 76)
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, SimpleNamespace(collector=collector, snapshot=snapshot, error=None), app.arguments(["--demo"]))
+        self.assertIn("Pressure CRITICAL", "".join(terminal.lines[9][:36]))
+        self.assertIn("Avg", "".join(terminal.lines[10][:36]))
 
     def test_four_panels_fit_supported_terminal_sizes(self):
         collector = app.DemoCollector()
@@ -739,11 +1001,11 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(cpu_colors, {2 << 8, 4 << 8})
                 self.assertEqual(gpu_colors, {2 << 8, 4 << 8})
                 gpu_history_colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls
-                                      if row == 8 and col >= left + 10 and text in "▁▂▃▄▅▆▇█"}
+                                      if row == 7 and col >= left + 10 and text in "▁▂▃▄▅▆▇█"}
                 self.assertEqual(gpu_history_colors, {4 << 8})
                 detail_lines = app.memory_details(sampler.snapshot, left - 4)
                 expected_width, _, suffix, swap_below = app.swap_layout(sampler.snapshot, left - 4)
-                swap_row = 13 + len(detail_lines)
+                swap_row = 12 + len(detail_lines)
                 swap_line = "".join(terminal.lines[swap_row][:left])
                 self.assertIn("Swap", swap_line)
                 self.assertIn(swap_label, swap_line)
@@ -754,18 +1016,19 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(swap_cells.count("█"), filled)
                 self.assertIn("0-40W fixed" if height == 40 else "auto", output)
                 self.assertNotIn("+/-", output)
-                self.assertIn("USED | Pressure NORMAL", "".join(terminal.lines[11][:left]))
-                io_top = 10 + max(7, 5 + len(detail_lines) + len(swap_below))
-                details_rendered = " ".join("".join(terminal.lines[row][:left]) for row in range(13, swap_row))
+                self.assertIn("Avg", "".join(terminal.lines[10][:left]))
+                self.assertIn("Peak", "".join(terminal.lines[10][:left]))
+                io_top = 9 + max(7, 5 + len(detail_lines) + len(swap_below))
+                details_rendered = " ".join("".join(terminal.lines[row][:left]) for row in range(12, swap_row))
                 for label in ("Wired", "Cache", "Comp", "1.20"):
                     self.assertIn(label, details_rendered)
                 self.assertIn(suffix.strip(), swap_line)
                 swap_area = " ".join("".join(terminal.lines[row][:left]) for row in range(swap_row, io_top - 1))
                 self.assertIn("In0.0M/sOut0.0M/s", "".join(swap_area.replace("│", "").split()))
                 self.assertNotIn("Pressure NORMAL / Swp", output)
-                power_line = "".join(terminal.lines[11][left + 2:])
+                power_line = "".join(terminal.lines[10][left + 2:])
                 self.assertIn("[Peak ", power_line)
-                self.assertNotIn("peak", "".join(terminal.lines[13]).lower())
+                self.assertNotIn("peak", "".join(terminal.lines[12]).lower())
                 expanded = height >= io_top + 12
                 for start, end in [(2, left - 2), (left + 4, width - 3)]:
                     colors = {attr & 0xFF00 for row, col, text, attr in terminal.calls

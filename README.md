@@ -9,12 +9,14 @@ A colorful terminal monitor for Apple Silicon Macs, showing CPU, GPU, memory, sw
 ## Features
 
 - CPU utilization with total and per-core views; press `1` to switch.
+- Session average/peak CPU, GPU, and used RAM, plus estimated chip energy consumed in Wh.
+- macOS thermal status with nominal, fair, serious, and critical indicators.
 - GPU activity, active frequency, and estimated power.
 - Unified memory usage, memory pressure, wired memory, cache, and compression.
 - Swap usage and transfer rates, with graph length scaled to physical RAM.
-- Estimated CPU + GPU + Neural Engine power, recent peak, and an adaptive watt scale.
+- Estimated CPU + GPU + Neural Engine power, recent peak, and an adaptive watt scale; an optional system-power sensor reading appears separately.
 - Separate read/write and receive/send histories for disk and network traffic.
-- Process CPU, RSS, memory footprint, disk, and network columns, with sorting and an active-only filter.
+- Process CPU, RSS, memory footprint, disk, and network columns, with sorting, an active-only filter, and a toggleable parent/child tree.
 - Plain-text snapshots, newline-delimited JSON, and a demo mode that works on Linux too.
 
 Python's standard library and built-in macOS commands are all you need. No pip dependencies, background services, or installation scripts. The interface supports 256 colors, basic colors, monochrome, and an ASCII fallback.
@@ -68,6 +70,8 @@ To preview the interface on macOS or Linux without accessing hardware:
 | Key | Action |
 | --- | --- |
 | `1` | Toggle total/per-core CPU graphs |
+| `t` | Toggle process tree / flat list |
+| `h` | Show/hide thermal status |
 | `m` | Sort by resident memory (RSS) |
 | `f` | Sort by memory footprint |
 | `c` | Sort by CPU usage |
@@ -89,6 +93,9 @@ An active process has nonzero reported CPU, GPU, disk, or network activity and i
 # Show active processes and start with individual CPU cores.
 ./metaltop --active-only --per-core
 
+# Start with parent/child process relationships visible.
+./metaltop --tree
+
 # Refresh every two seconds and sort by memory footprint.
 ./metaltop --interval 2 --sort footprint
 
@@ -108,11 +115,19 @@ An active process has nonzero reported CPU, GPU, disk, or network activity and i
 
 ## Reading the display
 
+**Thermal status:** macOS reports nominal, fair, serious, or critical thermal state. This is a pressure indicator, not a temperature measurement or a direct report of CPU/GPU clock throttling. `h` shows/hides it; `--no-thermal` starts with it hidden. Unavailable readings show N/A.
+
+**Session statistics:** CPU and GPU average/peak values appear above their graphs. Used-RAM average/peak appears on the memory heading. These cover the whole running session, independent of the 60-sample graph history, and skip unavailable readings. Averages are means of valid samples, not time-weighted averages. On narrow screens, memory pressure moves into the RAM panel title to keep the statistics visible.
+
+**Process tree:** `t` switches between a flat sorted list and parent/child relationships. Sorting applies to roots and siblings in tree mode. Filters still apply; a child becomes a root if its parent is filtered out or has exited. Every row retains its own measurements; parent memory/CPU values do not include children. `--tree` also applies to plain text and JSON, where each process includes `ppid` and `tree_prefix`.
+
 **Memory:** CPU and GPU share unified RAM. `RSS GiB` is resident memory for a process; `Foot GiB` is the footprint charged to that process by macOS. Neither combines all the helper processes belonging to an app, and shared mappings mean RSS values should not be summed to estimate total RAM usage.
 
 **Swap:** graph length represents allocated swap relative to installed RAM. For example, 12 GiB of allocated swap on a 24 GiB Mac fills half the available graph width. Its fill and percentage represent used/allocated swap. Used/total size and In/Out rates sit together below the graph; sizes use at most two decimal places. `G` means GiB and `M/s` means MiB/s on compact labels.
 
-**Power:** the reading estimates CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. `--max-power W` sets a known chip-power display reference without changing power management.
+**Power:** CPU, GPU, and Neural Engine readings share one line (Neural Engine is shortened to ANE on narrow screens). The line below shows **Total system power** from the AppleSMC `PSTR` sensor when available, otherwise N/A. This optional sensor reports system DC power, not a measurement at the wall outlet. Its undocumented interface and availability vary by hardware/macOS; unsupported formats, access failures, and invalid or zero readings show N/A. The system value is never replaced with the chip sum. JSON exposes it as `system_watts`, with details in `system_power_status`.
+
+The chip headline and graph estimate CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. `--max-power W` sets a known chip-power display reference without changing power management. Session energy follows `[Peak …W]` as `[Energy …Wh]` (compact `E…Wh`). It integrates consecutive valid chip-power readings using monotonic elapsed time, beginning at the first power reading. Missing readings break the integration: unavailable intervals are excluded, not counted as zero. Energy is therefore an estimate over observed intervals, not a complete wall-energy measurement. JSON includes `energy_seconds` so coverage can be checked.
 
 **Process I/O and network:** percentages use capacity references, never a share of current aggregate traffic. Network capacity is detected from active, negotiated full-duplex Ethernet speeds when available. Disk maximum throughput is not guessed. Unknown capacity switches the corresponding process column to MiB/s (`IO M/s` or `NetM/s`). You can supply references explicitly:
 
@@ -136,10 +151,10 @@ python3 -m py_compile metaltop.py
 ./metaltop --demo --json --once
 ```
 
-The tests cover parsing, capacity normalization, counter deltas, unavailable metrics, process filtering, keyboard toggles, and terminal layouts. Hardware-dependent behavior still needs checking on an Apple Silicon Mac. See [Checking readings on a Mac](docs/measurements.md#checking-readings-on-a-mac) for raw diagnostic commands.
+The tests cover parsing, capacity normalization, counter deltas, unavailable metrics, process trees and filtering, thermal state handling, session averages/peaks and energy integration, read-only SMC sensor decoding and failure handling, keyboard toggles, and terminal layouts. Hardware-dependent behavior still needs checking on an Apple Silicon Mac. See [Checking readings on a Mac](docs/measurements.md#checking-readings-on-a-mac) for raw diagnostic commands.
 
 The screenshot was captured from the running curses interface using:
 
 ```sh
-./metaltop --demo --interval 0.5 --disk-capacity-mibs 2500
+./metaltop --demo --tree --interval 0.5 --disk-capacity-mibs 2500
 ```
