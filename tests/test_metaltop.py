@@ -324,8 +324,11 @@ class SystemPowerTests(unittest.TestCase):
             elif incoming.command == 9:
                 output.info.size, output.info.type = size, int.from_bytes(type_code, "big")
             elif incoming.command == 5:
-                self.assertEqual(incoming.info.size, 4)
-                output.bytes[:4] = app.struct.pack("<f", value)
+                self.assertEqual(incoming.info.size, size)
+                if type_code == b"ioft" and size == 8:
+                    output.bytes[:8] = int(round(value * 65536)).to_bytes(8, "little")
+                else:
+                    output.bytes[:4] = app.struct.pack("<f", value)
             else:
                 self.fail("Unexpected SMC operation (must be metadata/read only)")
             return 0
@@ -354,6 +357,14 @@ class SystemPowerTests(unittest.TestCase):
                 self.assertIn("unavailable", reader.status.lower())
                 reader.library.IOServiceClose.assert_called_once_with(12)
                 self.assertTrue(all(command in (9, 5) for command in self.commands))
+
+    def test_ioft_power_format_is_decoded_using_metadata_size(self):
+        reader = self.reader(value=22.5, size=8, type_code=b"ioft")
+        self.assertEqual(reader.read(), 22.5)
+        self.assertEqual(self.commands, [9, 5])
+        reader.library.IOServiceClose.assert_called_once_with(12)
+        self.assertIsNone(app.decode_smc_power(b"ioft", b"\x00" * 8))
+        self.assertIsNone(app.decode_smc_power(b"flt ", b"\x00" * 8))
 
     def test_smc_open_failure_releases_service_without_leaking_connection(self):
         reader = self.reader()
@@ -391,6 +402,83 @@ class SystemPowerTests(unittest.TestCase):
             self.assertTrue("ANE" in line or "Neural Engine" in line)
             self.assertEqual(line.count("100.00"), 3)
             self.assertEqual([color for text, color in fragments], [2, 1, 5])
+
+
+class PowerBreakdownAndCompatibilityTests(unittest.TestCase):
+    def test_other_is_system_minus_reported_chip_exactly_once(self):
+        snapshot = app.Snapshot(cpu_watts=4, gpu_watts=4, ane_watts=1, combined_watts=10, system_watts=25)
+        breakdown = app.power_breakdown(snapshot)
+        self.assertEqual(breakdown["other"], 15)
+        self.assertEqual(breakdown["scope"], "system")
+        self.assertEqual(breakdown["total"], 25)
+        self.assertEqual([color for name, value, color in breakdown["parts"]], [2, 1, 5, 6])
+        self.assertAlmostEqual(sum(value for name, value, color in breakdown["parts"][:3]), 10)
+        self.assertAlmostEqual(sum(value for name, value, color in breakdown["parts"]), 25)
+        snapshot.system_watts = None
+        chip_only = app.power_breakdown(snapshot)
+        self.assertEqual(chip_only["scope"], "chip")
+        self.assertEqual(len(chip_only["parts"]), 3)
+        self.assertIsNone(chip_only["other"])
+        self.assertAlmostEqual(sum(value for name, value, color in chip_only["parts"]), 10)
+
+    def test_negative_or_unknown_residual_is_not_fabricated(self):
+        snapshot = app.Snapshot(cpu_watts=4, gpu_watts=4, ane_watts=2, combined_watts=10, system_watts=9)
+        self.assertIsNone(app.power_breakdown(snapshot)["other"])
+        self.assertEqual(len(app.power_breakdown(snapshot)["parts"]), 3)
+        snapshot.combined_watts = None
+        snapshot.system_watts = 20
+        self.assertIsNone(app.power_breakdown(snapshot)["other"])
+        snapshot.combined_watts = 10
+        snapshot.cpu_watts = None
+        self.assertIsNone(app.power_breakdown(snapshot)["parts"][0][1])
+        self.assertEqual(app.power_breakdown(snapshot)["other"], 10)
+
+    def test_zero_chip_power_and_zero_residual_are_valid(self):
+        snapshot = app.Snapshot(cpu_watts=0, gpu_watts=0, ane_watts=0, combined_watts=0, system_watts=12)
+        self.assertEqual(app.power_breakdown(snapshot)["other"], 12)
+        snapshot.cpu_watts = snapshot.gpu_watts = snapshot.ane_watts = 4
+        snapshot.combined_watts = 12
+        self.assertEqual(app.power_breakdown(snapshot)["other"], 0)
+        self.assertEqual(len(app.power_breakdown(snapshot)["parts"]), 4)
+
+    def test_gpu_label_and_frequency_variants_do_not_use_chip_model_names(self):
+        for prefix in ("GPU HW", "GPU"):
+            text = f"{prefix} active residency: 42.5%\n{prefix} active frequency: 1.25 GHz\nGPU Power: 1.25 W"
+            self.assertEqual(app.parse_gpu(text), dict(gpu_percent=42.5, gpu_mhz=1250, gpu_watts=1.25))
+        self.assertIsNone(app.read_power_watts("CPU Power: -1 W", "CPU Power"))
+        self.assertIsNone(app.read_power_watts("CPU Power: 1e999 W", "CPU Power"))
+        self.assertEqual(app.read_power_watts("CPU Power: 1.25e3 mW", "CPU Power"), 1.25)
+
+    def test_wide_core_layout_accommodates_large_core_counts(self):
+        for count in (8, 12, 16, 24, 32, 64):
+            columns, cell, rows = app.core_layout(count, 66)
+            self.assertEqual(columns, 4)
+            self.assertGreaterEqual(cell, 16)
+            self.assertGreaterEqual(rows * columns, count)
+        self.assertEqual(app.core_layout(8, 32), (2, 16, 4))
+
+    def test_sampler_negotiates_and_caches_rejected_capabilities_individually(self):
+        collector = app.Collector.__new__(app.Collector)
+        collector.interval = 1
+        collector.power_samplers = ["tasks", "cpu_power", "gpu_power"]
+        collector.task_flags = ["--show-process-io", "--show-process-netstats"]
+        collector.task_sampling = True
+        commands = []
+        def run(command, **kwargs):
+            commands.append(command)
+            if "--show-process-netstats" in command:
+                raise RuntimeError("unknown option '--show-process-netstats'; supported: --show-process-io")
+            if "gpu_power" in command[command.index("--samplers") + 1]:
+                raise RuntimeError("unsupported sampler: gpu_power; available samplers: tasks cpu_power")
+            return POWER
+        with patch.object(app, "run", side_effect=run), patch.object(app.os, "geteuid", return_value=0):
+            self.assertEqual(collector.sample_power(), POWER)
+            self.assertEqual(collector.sample_power(), POWER)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(collector.power_samplers, ["tasks", "cpu_power"])
+        self.assertEqual(collector.task_flags, ["--show-process-io"])
+        self.assertTrue(collector.task_sampling)
+        self.assertTrue(all("--show-process-gpu" not in command for command in commands))
 
 
 class SessionAndThermalTests(unittest.TestCase):
@@ -630,6 +718,19 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(snapshot.disk_capacity_rate, 2000)
         self.assertIn("Manual", snapshot.network_capacity_source)
 
+    def test_chip_brand_is_not_an_allowlist_and_missing_brand_is_not_fatal(self):
+        for brand in ("Apple M1", "Apple M2 Max", "Apple M3 Ultra", "Apple M4", "Apple M5 Pro", "Apple M99", None):
+            def commands(command, **kwargs):
+                if command[-1] == "machdep.cpu.brand_string":
+                    if brand is None:
+                        raise RuntimeError("unknown oid")
+                    return brand
+                return self.command(command, **kwargs)
+            with self.subTest(brand=brand), patch.object(app, "run", side_effect=commands):
+                collector = app.Collector(1, no_gpu=True)
+                self.assertEqual(collector.chip, brand or "Apple Silicon")
+                self.assertEqual(collector.sample().cpu_percent, 45)
+
     def test_no_sudo_still_collects_memory_and_processes(self):
         with patch.object(app, "run", side_effect=self.command), patch.object(app.os, "geteuid", return_value=501):
             snapshot = app.Collector(1).sample()
@@ -692,8 +793,8 @@ class CollectorTests(unittest.TestCase):
         def commands(command, **kwargs):
             if "/usr/bin/powermetrics" in command:
                 commands_seen.append(command)
-                if "--show-process-gpu" in command:
-                    raise RuntimeError("unsupported option --show-process-gpu")
+                if "tasks,cpu_power,gpu_power" in command:
+                    raise RuntimeError("invalid sampler: tasks")
                 return GPU + POWER
             return self.command(command, **kwargs)
         with patch.object(app, "run", side_effect=commands):
@@ -826,10 +927,56 @@ class DashboardTests(unittest.TestCase):
                     self.assertIn("CPU", components)
                     self.assertIn("GPU", components)
                     self.assertIn("0.10W", components.replace(" ", ""))
-                    self.assertIn("Total system power " + ("N/A" if system_watts is None else "22.50 W"), system)
+                    if system_watts is None:
+                        self.assertIn("Total system power N/A", system)
+                    else:
+                        self.assertIn("22.50W", system.replace(" ", ""))
+                        self.assertIn("Other", system)
                     for start, end in ((0, left), (left + 2, width - 1)):
                         self.assertIn("Trend", "".join(terminal.lines[7][start:end]))
                         self.assertIn("╰", "".join(terminal.lines[8][start:end]))
+
+    def test_power_histories_are_aligned_and_total_is_not_a_chip_fallback(self):
+        for width in (76, 100, 144):
+            for system in (None, 100):
+                with self.subTest(width=width, system=system):
+                    collector = app.DemoCollector()
+                    snapshot = collector.sample()
+                    snapshot.cpu_watts, snapshot.gpu_watts, snapshot.ane_watts, snapshot.combined_watts = 3, 4, 1, 8
+                    snapshot.system_watts = system
+                    terminal = self.Terminal(32, width)
+                    with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+                        app.screen(terminal, SimpleNamespace(collector=collector, snapshot=snapshot, error=None), app.arguments(["--demo"]))
+                    left = (width - 3) // 2
+                    chip = "".join(terminal.lines[14][left + 2:])
+                    total = "".join(terminal.lines[15][left + 2:])
+                    self.assertIn("Chip", chip)
+                    self.assertIn("Total", total)
+                    if system is None:
+                        self.assertIn("N/A", total)
+                        self.assertNotIn("Other", "".join(terminal.lines[12][left + 2:]))
+                    else:
+                        self.assertNotIn("N/A", total)
+                        self.assertIn("130W", "".join(terminal.lines[9][left + 2:]))
+                        self.assertIn("Other", "".join(terminal.lines[12][left + 2:]))
+                    positions = []
+                    for row in (14, 15):
+                        positions.append(min(col for y, col, text, attr in terminal.calls
+                                             if y == row and col > left + 6 and text in "·▁▂▃▄▅▆▇█"))
+                    self.assertEqual(positions[0], positions[1])
+
+    def test_large_core_count_uses_wide_layout_without_losing_cores(self):
+        collector = app.DemoCollector(per_core=True)
+        snapshot = collector.sample()
+        snapshot.cpu_cores = [dict(core=index, cpu_percent=50, cpu_user=40, cpu_system=10) for index in range(64)]
+        terminal = self.Terminal(36, 144)
+        with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
+            app.screen(terminal, SimpleNamespace(collector=collector, snapshot=snapshot, error=None), app.arguments(["--demo", "--per-core"]))
+        output = "\n".join("".join(line) for line in terminal.lines)
+        self.assertNotIn("Resize terminal", output)
+        for index in range(64):
+            row, col = 6 + index // 4, 2 + (index % 4) * 16
+            self.assertEqual("".join(terminal.lines[row][col:col + 2]), f"{index:02d}")
 
     def test_tree_and_thermal_toggles_with_session_headings(self):
         collector = app.DemoCollector(per_core=True)
@@ -990,7 +1137,7 @@ class DashboardTests(unittest.TestCase):
                     args = app.arguments(["--demo", "--max-power", "40"] if height == 40 else ["--demo"])
                     app.screen(terminal, sampler, args)
                 output = "\n".join("".join(line) for line in terminal.lines)
-                for label in ("CPU", "GPU", "RAM / UNIFIED", "POWER / CHIP ESTIMATE",
+                for label in ("CPU", "GPU", "RAM / UNIFIED", "POWER",
                               "Pressure NORMAL", "DISK I/O", "NET I/O", "Read", "Write", "Recv", "Send"):
                     self.assertIn(label, output)
                 left = (width - 3) // 2
@@ -1018,7 +1165,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertNotIn("+/-", output)
                 self.assertIn("Avg", "".join(terminal.lines[10][:left]))
                 self.assertIn("Peak", "".join(terminal.lines[10][:left]))
-                io_top = 9 + max(7, 5 + len(detail_lines) + len(swap_below))
+                io_top = 9 + max(8, 5 + len(detail_lines) + len(swap_below))
                 details_rendered = " ".join("".join(terminal.lines[row][:left]) for row in range(12, swap_row))
                 for label in ("Wired", "Cache", "Comp", "1.20"):
                     self.assertIn(label, details_rendered)

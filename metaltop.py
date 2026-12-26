@@ -143,14 +143,22 @@ def parse_swap(text):
     return amount("used"), amount("total")
 
 
+def read_power_watts(text, label):
+    match = re.search(rf"^\s*{label}:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(mW|W)\b", text, re.M | re.I)
+    if not match:
+        return None
+    value = float(match[1]) / (1000 if match[2].lower() == "mw" else 1)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def parse_gpu(text):
     def number(pattern):
         match = re.search(pattern, text, re.I)
         return float(match[1]) if match else None
-    percent = number(r"GPU HW active residency:\s*([\d.]+)%")
-    mhz = number(r"GPU HW active frequency:\s*([\d.]+)\s*MHz")
-    power = re.search(r"GPU Power:\s*([\d.]+)\s*(mW|W)\b", text, re.I)
-    watts = float(power[1]) / (1000 if power[2].lower() == "mw" else 1) if power else None
+    percent = number(r"GPU (?:HW )?active residency:\s*([\d.]+)%")
+    frequency = re.search(r"GPU (?:HW )?active frequency:\s*([\d.]+)\s*(MHz|GHz)\b", text, re.I)
+    mhz = float(frequency[1]) * (1000 if frequency[2].lower() == "ghz" else 1) if frequency else None
+    watts = read_power_watts(text, "GPU Power")
     if percent is not None and not 0 <= percent <= 100:
         percent = None
     return dict(gpu_percent=percent, gpu_watts=watts, gpu_mhz=mhz)
@@ -158,8 +166,7 @@ def parse_gpu(text):
 
 def parse_power(text):
     def watts(label):
-        match = re.search(rf"^\s*{label}:\s*([\d.]+)\s*(mW|W)\b", text, re.M | re.I)
-        return float(match[1]) / (1000 if match[2].lower() == "mw" else 1) if match else None
+        return read_power_watts(text, label)
     # Do not silently substitute a partial sum for the reported combined value.
     return dict(cpu_watts=watts("CPU Power"), ane_watts=watts("ANE Power"),
                 combined_watts=watts(r"Combined Power \(CPU \+ GPU \+ ANE\)"))
@@ -586,16 +593,17 @@ class SystemPowerReader:
             request.key = int.from_bytes(b"PSTR", "big")
             request.command = 9  # Read key metadata.
             info = self.query(connection.value, request).info
-            if info.size != 4 or info.type != int.from_bytes(b"flt ", "big"):
+            type_code = info.type.to_bytes(4, "big")
+            if (type_code, info.size) not in ((b"flt ", 4), (b"ioft", 8)):
                 raise RuntimeError("Unsupported PSTR sensor format")
             request = SMCData()
             request.key = int.from_bytes(b"PSTR", "big")
-            request.info.size = 4
+            request.info.size = info.size
             request.command = 5  # Read key bytes; never send a write command.
             data = self.query(connection.value, request)
-            value = struct.unpack("<f", bytes(data.bytes[:4]))[0]
+            value = decode_smc_power(type_code, bytes(data.bytes[:info.size]))
             # A running machine cannot draw zero watts; zero is a known missing-sensor sentinel.
-            if not math.isfinite(value) or value <= 0:
+            if value is None:
                 raise RuntimeError("Invalid PSTR sensor reading")
             self.status = "AppleSMC PSTR / system DC power sensor"
             return value
@@ -718,8 +726,50 @@ class Collector:
         self.disk = DiskMeter()
         self.network = NetworkMeter(interface)
         self.task_sampling = True
+        self.power_samplers = ["tasks", "cpu_power", "gpu_power"]
+        self.task_flags = ["--show-process-io", "--show-process-netstats"]
         self.total = int(run(["/usr/sbin/sysctl", "-n", "hw.memsize"]).strip())
-        self.chip = run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+        try:
+            self.chip = run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]).strip() or "Apple Silicon"
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            self.chip = "Apple Silicon"
+
+    def sample_power(self):
+        """Learn unsupported flags/samplers from this OS, not a chip-model table."""
+        while self.power_samplers:
+            command = ["/usr/bin/powermetrics", "--samplers", ",".join(self.power_samplers),
+                       "-i", str(round(self.interval * 1000)), "-n", "1"]
+            if self.task_sampling:
+                command.extend(self.task_flags)
+            if os.geteuid() != 0:
+                command = ["/usr/bin/sudo", "-n"] + command
+            try:
+                return run(command, timeout=self.interval + 5)
+            except RuntimeError as error:
+                detail = str(error)
+                if not re.search(r"unrecognized|unknown option|unsupported|not supported|invalid sampler|unknown sampler", detail, re.I):
+                    raise
+                option = re.search(r"\boption\s*[:=]?\s*['\"]?(--[\w-]+)", detail, re.I)
+                rejected = option[1] if option and option[1] in self.task_flags else None
+                if rejected and self.task_sampling:
+                    self.task_flags.remove(rejected)
+                    continue
+                if re.search(r"sampler", detail, re.I):
+                    named = re.search(r"\bsamplers?(?:\s+name)?\s*[:=]?\s*['\"]?([a-z][a-z0-9_]*)", detail, re.I)
+                    rejected_sampler = named[1].lower() if named and named[1].lower() in self.power_samplers else None
+                    if rejected_sampler:
+                        self.power_samplers.remove(rejected_sampler)
+                        self.task_sampling = "tasks" in self.power_samplers
+                        continue
+                # Older releases sometimes reject flags without naming one.
+                if self.task_sampling and self.task_flags:
+                    self.task_flags.clear()
+                elif self.task_sampling:
+                    self.power_samplers.remove("tasks")
+                    self.task_sampling = False
+                else:
+                    raise
+        raise RuntimeError("No supported powermetrics samplers available")
 
     def sample(self):
         snapshot = Snapshot(disk_capacity_rate=self.disk_capacity, network_capacity_rate=self.net_capacity)
@@ -755,23 +805,8 @@ class Collector:
             snapshot.gpu_status = "Disabled (--no-gpu)"
             snapshot.power_status = "Disabled (--no-gpu)"
         else:
-            command = ["/usr/bin/powermetrics", "--samplers", "cpu_power,gpu_power", "-i",
-                       str(round(self.interval * 1000)), "-n", "1"]
-            if self.task_sampling:
-                command[2] = "tasks,cpu_power,gpu_power"
-                command.extend(["--show-process-gpu", "--show-process-io", "--show-process-netstats"])
-            if os.geteuid() != 0:
-                command = ["/usr/bin/sudo", "-n"] + command
             try:
-                try:
-                    output = run(command, timeout=self.interval + 5)
-                except RuntimeError as error:
-                    if not self.task_sampling or not re.search(r"unrecognized|unknown option|unsupported|not supported|invalid sampler", str(error), re.I):
-                        raise
-                    self.task_sampling = False
-                    command = command[:-3]
-                    command[command.index("--samplers") + 1] = "cpu_power,gpu_power"
-                    output = run(command, timeout=self.interval + 5)
+                output = self.sample_power()
                 task_metrics = parse_task_metrics(output, snapshot.disk_capacity_rate, snapshot.network_capacity_rate)
                 if task_metrics:
                     snapshot.process_status = traffic_status(snapshot)
@@ -784,7 +819,8 @@ class Collector:
                                          if snapshot.combined_watts is not None
                                          else "Combined power unavailable; component readings may be present")
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-                snapshot.gpu_status = f"Unavailable: {error} (try sudo -v before launch)"
+                hint = " (try sudo -v before launch)" if re.search(r"sudo|permission|privilege|not permitted|must be root", str(error), re.I) else ""
+                snapshot.gpu_status = f"Unavailable: {error}{hint}"
                 snapshot.power_status = snapshot.gpu_status
         if cpu_started:
             try:
@@ -848,7 +884,7 @@ class Collector:
 
 
 class DemoCollector:
-    chip = "Apple M2 / SIMULATED DATA"
+    chip = "Apple Silicon / SIMULATED DATA"
 
     def __init__(self, per_core=False, disk_capacity=None, net_capacity=None):
         self.disk_capacity = disk_capacity
@@ -1004,6 +1040,59 @@ def memory_heading(snapshot, width):
     return f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G {stats}", True
 
 
+def core_layout(count, width):
+    """Use more core columns on wide terminals, regardless of chip generation."""
+    columns = min(max(1, count), max(2, width // 16))
+    return columns, width // columns, math.ceil(count / columns)
+
+
+def decode_smc_power(type_code, data):
+    if type_code == b"flt " and len(data) == 4:
+        value = struct.unpack("<f", data)[0]
+    elif type_code == b"ioft" and len(data) == 8:
+        value = int.from_bytes(data, "little") / 65536
+    else:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def power_breakdown(snapshot):
+    """Partition chip estimates and an optional system-minus-chip residual."""
+    def valid(value, positive=False):
+        return value is not None and math.isfinite(value) and (value > 0 if positive else value >= 0)
+
+    chip = snapshot.combined_watts if valid(snapshot.combined_watts) else None
+    system = snapshot.system_watts if valid(snapshot.system_watts, positive=True) else None
+    readings = [value if valid(value) else None for value in
+                (snapshot.cpu_watts, snapshot.gpu_watts, snapshot.ane_watts)]
+    # Account for rounding/model differences using the explicitly reported chip
+    # budget. Never subtract both chip and component totals from system power.
+    if chip is not None and all(value is not None for value in readings):
+        component_sum = sum(readings)
+        if component_sum > 0:
+            readings = [value * chip / component_sum for value in readings]
+        elif chip != 0:
+            readings = [None, None, None]  # The chip total cannot be attributed.
+    parts = [(name, value, color) for name, value, color in zip(
+        ("cpu_power", "gpu_power", "ane_power"), readings, (2, 1, 5))]
+    other = system - chip if system is not None and chip is not None and system >= chip else None
+    if other is not None:
+        parts.append(("other_power", other, 6))
+    return dict(parts=parts, other=other, scope="system" if other is not None else "chip",
+                total=system if other is not None else chip)
+
+
+def system_power_fragments(snapshot, breakdown, width):
+    if snapshot.system_watts is None:
+        return [("Total system power N/A", 0)]
+    other = watts(breakdown["other"])
+    fragments = [(f"Total system power {watts(snapshot.system_watts)}", 0), (f" | Other {other}", 6)]
+    if sum(len(text) for text, color in fragments) > width:
+        fragments = [(f"System {watts(snapshot.system_watts).replace(' ', '')}", 0),
+                     (f" | Other {other.replace(' ', '')}", 6)]
+    return fragments
+
+
 def component_power_fragments(snapshot, width):
     readings = (snapshot.cpu_watts, snapshot.gpu_watts, snapshot.ane_watts)
     styles = (("CPU ", "  GPU ", "  Neural Engine ", False),
@@ -1157,7 +1246,7 @@ def screen(stdscr, sampler, args):
         "╭─╮│╰╯▁█".encode(sys.stdout.encoding or "ascii")
     except UnicodeEncodeError:
         unicode = False
-    history = {name: deque(maxlen=60) for name in ("cpu", "gpu", "ram", "power", "read", "write", "receive", "send")}
+    history = {name: deque(maxlen=60) for name in ("cpu", "gpu", "ram", "power", "read", "write", "receive", "send", "system_power")}
     last_timestamp = None
     sort, active_only = args.sort, args.active_only
     show_per_core = args.per_core
@@ -1235,12 +1324,14 @@ def screen(stdscr, sampler, args):
             put(2, "Resize terminal to at least 76 columns x 24 rows. q: quit")
         else:
             used_percent = snapshot.used / snapshot.total * 100 if snapshot.total else None
+            breakdown = power_breakdown(snapshot)
             if snapshot.timestamp != last_timestamp:
                 for name, value in (("cpu", snapshot.cpu_percent), ("gpu", snapshot.gpu_percent),
                                     ("ram", used_percent), ("power", snapshot.combined_watts),
                                     ("read", snapshot.disk_read_rate), ("write", snapshot.disk_write_rate),
                                     ("receive", snapshot.network_receive_rate), ("send", snapshot.network_send_rate)):
                     history[name].append(value)
+                history["system_power"].append(snapshot.system_watts)
                 last_timestamp = snapshot.timestamp
             age = time.time() - snapshot.timestamp
             stale = age > max(5, args.interval * 3)
@@ -1254,13 +1345,14 @@ def screen(stdscr, sampler, args):
             pressure_color = {"normal": 2, "warning": 3, "critical": 4}.get(snapshot.pressure, 3)
             graph_width = max(6, min(left, right) - 12)
 
-            core_rows = math.ceil(len(snapshot.cpu_cores) / 2) if show_per_core else 0
+            core_columns, cell_width, available_core_rows = core_layout(len(snapshot.cpu_cores), left - 4)
+            core_rows = available_core_rows if show_per_core else 0
             cpu_height = max(6, 4 + core_rows)
             ram_top = 3 + cpu_height
             details = memory_details(snapshot, left - 4)
             swap_width, swap_percent, swap_suffix, swap_below = swap_layout(snapshot, left - 4)
             swap_row = ram_top + 3 + len(details)
-            ram_height = max(7, 5 + len(details) + len(swap_below))
+            ram_height = max(8, 5 + len(details) + len(swap_below))
             io_top = ram_top + ram_height
             if height < io_top + 5:
                 put(2, f"Resize terminal to at least {io_top + 5} rows. 1: total CPU view")
@@ -1276,14 +1368,14 @@ def screen(stdscr, sampler, args):
             cpu(1, utilization_heading(snapshot.cpu_percent, snapshot.cpu_average, snapshot.cpu_peak, left - 4, "BUSY"), True)
             meter(5, 2, left - 14, [(snapshot.cpu_user, 2), (snapshot.cpu_system, 4)], snapshot.cpu_percent)
             if show_per_core and snapshot.cpu_cores:
-                cell_width = (left - 4) // 2
+                label_size = max(3, len(str(len(snapshot.cpu_cores) - 1)) + 1)
                 for index, core in enumerate(snapshot.cpu_cores):
-                    row, col = 6 + index // 2, 2 + (index % 2) * cell_width
+                    row, col = 6 + index // core_columns, 2 + (index % core_columns) * cell_width
                     put(row, f"{core['core']:02d} ", 7, col=col)
-                    cells, known = meter_cells([(core["cpu_user"], 2), (core["cpu_system"], 4)], max(1, cell_width - 8))
+                    cells, known = meter_cells([(core["cpu_user"], 2), (core["cpu_system"], 4)], max(1, cell_width - label_size - 5))
                     for cell_index, color in enumerate(cells):
                         glyph = ("█" if unicode else "|") if color != 7 else ("░" if unicode else ".")
-                        put(row, glyph if known else "?", color, col=col + 3 + cell_index, dim=color == 7)
+                        put(row, glyph if known else "?", color, col=col + label_size + cell_index, dim=color == 7)
                     value = "N/A" if core["cpu_percent"] is None else f"{core['cpu_percent']:.0f}%"
                     put(row, f"{value:>4} ", 8, col=col + cell_width - 5)
             else:
@@ -1321,27 +1413,27 @@ def screen(stdscr, sampler, args):
             for index, line in enumerate(swap_below, swap_row - ram_top + 1):
                 ram(index, line, tint=0)
 
-            power = panel(ram_top, left + 2, right, "POWER / CHIP ESTIMATE", 5, panel_height=ram_height)
+            parts = breakdown["parts"]
+            bar_total = sum(value for name, value, color in parts) if all(value is not None for name, value, color in parts) else None
+            ceiling = power_ceiling(list(history["power"]) + list(history["system_power"]) + [bar_total], args.max_power)
+            scale_mode = "fixed" if args.max_power is not None else "auto"
+            power_title = f"POWER / BREAKDOWN | 0-{ceiling:g}W {scale_mode}"
+            if len(power_title) > right - 6:
+                power_title = f"POWER 0-{ceiling:g}W {scale_mode}"
+            power = panel(ram_top, left + 2, right, power_title, 5, panel_height=ram_height)
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
             headline = power_heading(snapshot, observed_peak, right - 4)
             power(1, headline, True)
             colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4), right - 4)
-            power(3, f"Total system power {watts(snapshot.system_watts)}", tint=0)
-            ceiling = power_ceiling(history["power"], args.max_power)
-            components = [(snapshot.cpu_watts, 2), (snapshot.gpu_watts, 1), (snapshot.ane_watts, 5)]
-            component_total = sum(value for value, _ in components if value is not None)
-            # Keep the meter and history on the same watt scale. Component
-            # colors partition the reported total, rather than always filling it.
-            if snapshot.combined_watts is not None:
-                if all(value is not None for value, _ in components) and component_total > 0:
-                    components = [(value * snapshot.combined_watts / component_total, color) for value, color in components]
-                else:
-                    components = [(snapshot.combined_watts, 5)]
-            else:
-                components = [(None, 5)]
-            meter(ram_top + 4, left + 4, right - 14, components, None, total=ceiling, suffix=" total")
-            scale_mode = "fixed" if args.max_power is not None else "auto"
-            trend(ram_top + 5, left + 4, "power", graph_width + 6, ceiling, f"0-{ceiling:g}W {scale_mode} ")
+            colored_text(ram_top + 3, left + 4, system_power_fragments(snapshot, breakdown, right - 4), right - 4)
+            components = [(value, color) for name, value, color in breakdown["parts"]]
+            meter(ram_top + 4, left + 4, right - 14, components, None, total=ceiling,
+                  suffix=" " + breakdown["scope"])
+            for row, name, label, tint, value in ((ram_top + 5, "power", "Chip  ", 1, snapshot.combined_watts),
+                                                   (ram_top + 6, "system_power", "Total ", 6, snapshot.system_watts)):
+                trend(row, left + 4, name, right - 4, ceiling, label, tint=tint, fill=True)
+                if value is None:
+                    put(row, "N/A", 7, col=left + right - 3)
 
             # Keep sampler failures visible without replacing the memory status.
             if snapshot.gpu_percent is None or snapshot.combined_watts is None:
@@ -1399,7 +1491,7 @@ def screen(stdscr, sampler, args):
             notice = "; ".join(snapshot.errors) or sampler.error or snapshot.process_status
             if expanded:
                 put(height - 3, f" {notice}", 3 if snapshot.errors or sampler.error else 0)
-                put(height - 2, " Graph + energy = CPU + GPU + ANE estimates; system sensor is separate.")
+                put(height - 2, " Other = system - chip (when available); peak + energy refer to chip power.")
             elif height - 2 > io_top + 3:
                 put(height - 2, f" {notice}" if snapshot.errors or sampler.error else
                     f" Enlarge to {first_process_row + 4} rows for processes. Power shows chip estimates.",
@@ -1430,6 +1522,7 @@ def print_snapshot(snapshot, args):
         record = asdict(snapshot)
         record["processes"] = [dict(asdict(process), tree_prefix=prefix) for process, prefix in
                                process_rows(snapshot, args.sort, args.active_only, args.filter, args.tree)]
+        record["other_watts"] = power_breakdown(snapshot)["other"]
         record["simulated"] = args.demo
         print(json.dumps(record), flush=True)
         return
@@ -1444,6 +1537,8 @@ def print_snapshot(snapshot, args):
     print(f"GPU power {power} | active frequency {frequency}")
     print(f"Chip power {watts(snapshot.combined_watts)} | CPU {watts(snapshot.cpu_watts)} | GPU {watts(snapshot.gpu_watts)} | ANE {watts(snapshot.ane_watts)}")
     print(f"Total system power {watts(snapshot.system_watts)}")
+    if snapshot.system_watts is not None:
+        print(f"Other system power {watts(power_breakdown(snapshot)['other'])}")
     print(f"Session CPU Avg {percent(snapshot.cpu_average)} / Peak {percent(snapshot.cpu_peak)} | "
           f"GPU Avg {percent(snapshot.gpu_average)} / Peak {percent(snapshot.gpu_peak)}")
     print(f"Session memory Avg {gib(snapshot.memory_average)} / Peak {gib(snapshot.memory_peak)} | "
@@ -1474,7 +1569,7 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interval", type=float, default=1, help="sample interval in seconds (0.5 to 60)")
     parser.add_argument("--max-power", type=float, default=None,
-                        help="known CPU+GPU+ANE power limit in watts; otherwise auto-scale measured power")
+                        help="fixed power graph range in watts; otherwise auto-scale the displayed breakdown")
     parser.add_argument("--disk-capacity-mibs", type=float, default=None,
                         help="measured combined disk throughput reference in MiB/s for process IO%%")
     parser.add_argument("--net-capacity-mbps", type=float, default=None,

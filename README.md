@@ -14,7 +14,7 @@ A colorful terminal monitor for Apple Silicon Macs, showing CPU, GPU, memory, sw
 - GPU activity, active frequency, and estimated power.
 - Unified memory usage, memory pressure, wired memory, cache, and compression.
 - Swap usage and transfer rates, with graph length scaled to physical RAM.
-- Estimated CPU + GPU + Neural Engine power, recent peak, and an adaptive watt scale; an optional system-power sensor reading appears separately.
+- Power breakdown for CPU, GPU, Neural Engine, and optional “Other” system consumption, with separate chip/system histories and a shared adaptive watt scale.
 - Separate read/write and receive/send histories for disk and network traffic.
 - Process CPU, RSS, memory footprint, disk, and network columns, with sorting, an active-only filter, and a toggleable parent/child tree.
 - Plain-text snapshots, newline-delimited JSON, and a demo mode that works on Linux too.
@@ -23,11 +23,13 @@ Python's standard library and built-in macOS commands are all you need. No pip d
 
 ## Requirements
 
-- An Apple Silicon Mac with **native arm64 Python 3.9+** and curses support.
+- An Apple **M-series Mac** (base, Pro, Max, or Ultra) with **native arm64 Python 3.9+** and curses support.
 - A terminal at least **76 columns × 24 rows**; **120 × 36** or larger is recommended for the process table and longer labels.
 - Sudo authorization for GPU, power, and per-process I/O/network sampling.
 
-Live monitoring targets Apple Silicon macOS. Command output and available measurements vary by macOS version. Missing readings show `N/A`, never a fabricated zero. Live readings still need validation on the target Mac mini M2; local tests and the screenshot use simulated or fixture data.
+The app uses runtime capabilities rather than an M-chip allowlist: core count, installed RAM, and model name are discovered from macOS. Wide terminals use additional core columns for larger chips. Unsupported `powermetrics` flags/samplers are removed individually and remembered for the session, preserving the measurements that are supported. Native arm64 Python is required; Intel Macs are outside the live-monitoring target.
+
+Command output and sensor availability vary by macOS release and hardware. Missing readings show `N/A`, never a fabricated zero. Live hardware readings still need validation across Apple Silicon Macs; local tests and the screenshot use simulated or fixture data and do not certify every model.
 
 ## Quick start
 
@@ -125,9 +127,13 @@ An active process has nonzero reported CPU, GPU, disk, or network activity and i
 
 **Swap:** graph length represents allocated swap relative to installed RAM. For example, 12 GiB of allocated swap on a 24 GiB Mac fills half the available graph width. Its fill and percentage represent used/allocated swap. Used/total size and In/Out rates sit together below the graph; sizes use at most two decimal places. `G` means GiB and `M/s` means MiB/s on compact labels.
 
-**Power:** CPU, GPU, and Neural Engine readings share one line (Neural Engine is shortened to ANE on narrow screens). The line below shows **Total system power** from the AppleSMC `PSTR` sensor when available, otherwise N/A. This optional sensor reports system DC power, not a measurement at the wall outlet. Its undocumented interface and availability vary by hardware/macOS; unsupported formats, access failures, and invalid or zero readings show N/A. The system value is never replaced with the chip sum. JSON exposes it as `system_watts`, with details in `system_power_status`.
+**Power:** CPU, GPU, and Neural Engine readings share one line (Neural Engine is shortened to ANE on narrow screens). The line below shows **Total system power** from the AppleSMC `PSTR` sensor when available, otherwise N/A. This optional sensor reports system DC power, not a measurement at the wall outlet. Its undocumented interface and availability vary by hardware/macOS; unsupported formats, access failures, and invalid or zero readings show N/A. Both 32-bit float and 48.16 fixed-point sensor formats are supported. The system value is never replaced with the chip sum. JSON exposes it as `system_watts`, with details in `system_power_status`.
 
-The chip headline and graph estimate CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. `--max-power W` sets a known chip-power display reference without changing power management. Session energy follows `[Peak …W]` as `[Energy …Wh]` (compact `E…Wh`). It integrates consecutive valid chip-power readings using monotonic elapsed time, beginning at the first power reading. Missing readings break the integration: unavailable intervals are excluded, not counted as zero. Energy is therefore an estimate over observed intervals, not a complete wall-energy measurement. JSON includes `energy_seconds` so coverage can be checked.
+The stacked bar shows CPU, GPU, and Neural Engine. When system and chip readings permit it, an amber fourth segment shows **Other = total system power − reported chip power**. The system total is not added as another segment, so chip consumption is counted once. Chip component shares are proportionally reconciled to the explicitly reported combined chip budget when they differ. If system power is absent, only the three chip components appear. An unknown chip budget or a system reading below chip power leaves Other unavailable instead of inventing or displaying a negative residual.
+
+Two aligned histories below the bar show **Chip** power and **Total** system power over the latest 60 displayed samples, sharing the bar’s watt scale. Missing history is muted, and a missing current total shows N/A; chip power is never substituted for total-system history. Automatic scaling follows the displayed chip/system readings. `--max-power W` fixes the display range for both graphs and the bar, not a hardware power limit.
+
+The chip headline estimates CPU + GPU + Apple Neural Engine consumption. It excludes other components and power supply losses, so it is not wall power. The default scale follows recent measurements; `[Peak …W]` is an observed peak, not a hardware limit. Session energy follows `[Peak …W]` as `[Energy …Wh]` (compact `E…Wh`). It integrates consecutive valid chip-power readings using monotonic elapsed time, beginning at the first power reading. Missing readings break the integration: unavailable intervals are excluded, not counted as zero. Energy is therefore an estimate over observed intervals, not a complete wall-energy measurement. JSON includes `energy_seconds` so coverage can be checked.
 
 **Process I/O and network:** percentages use capacity references, never a share of current aggregate traffic. Network capacity is detected from active, negotiated full-duplex Ethernet speeds when available. Disk maximum throughput is not guessed. Unknown capacity switches the corresponding process column to MiB/s (`IO M/s` or `NetM/s`). You can supply references explicitly:
 
@@ -151,7 +157,7 @@ python3 -m py_compile metaltop.py
 ./metaltop --demo --json --once
 ```
 
-The tests cover parsing, capacity normalization, counter deltas, unavailable metrics, process trees and filtering, thermal state handling, session averages/peaks and energy integration, read-only SMC sensor decoding and failure handling, keyboard toggles, and terminal layouts. Hardware-dependent behavior still needs checking on an Apple Silicon Mac. See [Checking readings on a Mac](docs/measurements.md#checking-readings-on-a-mac) for raw diagnostic commands.
+The tests cover parsing, capacity normalization, counter deltas, unavailable metrics, process trees and filtering, thermal state handling, session averages/peaks and energy integration, read-only SMC sensor formats and failure handling, power residuals, runtime sampler negotiation, keyboard toggles, and adaptive core layouts. Hardware-dependent behavior still needs checking on an Apple Silicon Mac. See [Checking readings on a Mac](docs/measurements.md#checking-readings-on-a-mac) for raw diagnostic commands.
 
 The screenshot was captured from the running curses interface using:
 
