@@ -402,6 +402,12 @@ class SystemPowerTests(unittest.TestCase):
             self.assertTrue("ANE" in line or "Neural Engine" in line)
             self.assertEqual(line.count("100.00"), 3)
             self.assertEqual([color for text, color in fragments], [2, 1, 5])
+            fragments = app.component_power_fragments(snapshot, width, other=100)
+            line = "".join(text for text, color in fragments)
+            self.assertLessEqual(len(line), width)
+            self.assertIn("Other", line)
+            self.assertLess(line.index("ANE") if "ANE" in line else line.index("Neural Engine"), line.index("Other"))
+            self.assertEqual([color for text, color in fragments], [2, 1, 5, 6])
 
 
 class PowerBreakdownAndCompatibilityTests(unittest.TestCase):
@@ -931,12 +937,13 @@ class DashboardTests(unittest.TestCase):
                     system = "".join(terminal.lines[12][left + 2:])
                     self.assertIn("CPU", components)
                     self.assertIn("GPU", components)
-                    self.assertIn("0.10W", components.replace(" ", ""))
+                    self.assertTrue("0.10W" in components.replace(" ", "") or "ANE0.1" in components)
                     if system_watts is None:
                         self.assertIn("Total system power N/A", system)
                     else:
                         self.assertIn("22.50W", system.replace(" ", ""))
-                        self.assertIn("Other", system)
+                        self.assertNotIn("Other", system)
+                        self.assertIn("Other", components)
                     for start, end in ((0, left), (left + 2, width - 1)):
                         history = "".join(terminal.lines[7][start + 2:end - 2])
                         self.assertTrue(history.startswith("Histogram "))
@@ -971,7 +978,8 @@ class DashboardTests(unittest.TestCase):
                     else:
                         self.assertNotIn("N/A", total)
                         self.assertIn("130W", "".join(terminal.lines[9][left + 2:]))
-                        self.assertIn("Other", "".join(terminal.lines[12][left + 2:]))
+                        self.assertIn("Other", "".join(terminal.lines[11][left + 2:]))
+                        self.assertNotIn("Other", "".join(terminal.lines[12][left + 2:]))
                     self.assertTrue(chip.startswith("Chip "))
                     self.assertTrue(total.startswith("Total "))
                     self.assertNotIn("N/A", chip)

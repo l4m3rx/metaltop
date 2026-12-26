@@ -1085,28 +1085,39 @@ def power_breakdown(snapshot):
                 total=system if other is not None else chip)
 
 
-def system_power_fragments(snapshot, breakdown, width):
+def system_power_fragments(snapshot, width):
     if snapshot.system_watts is None:
         return [("Total system power N/A", 0)]
-    other = watts(breakdown["other"])
-    fragments = [(f"Total system power {watts(snapshot.system_watts)}", 0), (f" | Other {other}", 6)]
+    fragments = [(f"Total system power {watts(snapshot.system_watts)}", 0)]
     if sum(len(text) for text, color in fragments) > width:
-        fragments = [(f"System {watts(snapshot.system_watts).replace(' ', '')}", 0),
-                     (f" | Other {other.replace(' ', '')}", 6)]
+        fragments = [(f"System {watts(snapshot.system_watts).replace(' ', '')}", 0)]
     return fragments
 
 
-def component_power_fragments(snapshot, width):
+def component_power_fragments(snapshot, width, other=None):
     readings = (snapshot.cpu_watts, snapshot.gpu_watts, snapshot.ane_watts)
+    colors = (2, 1, 5)
+    if other is not None:
+        readings += (other,)
+        colors += (6,)
     styles = (("CPU ", "  GPU ", "  Neural Engine ", False),
               ("CPU ", " GPU ", " Neural Engine ", True),
               ("CPU ", " GPU ", " ANE ", True),
               ("CPU", " GPU", " ANE", True))
     for first, second, third, compact in styles:
+        labels = (first, second, third, " Other" if first == "CPU" else " Other ")
         fragments = [(label + (watts(value).replace(" ", "") if compact else watts(value)), color)
-                     for label, value, color in zip((first, second, third), readings, (2, 1, 5))]
+                     for label, value, color in zip(labels, readings, colors)]
         if sum(len(text) for text, color in fragments) <= width:
             return fragments
+    if other is not None:
+        # Share the watt unit and reduce precision only in narrow panels.
+        for precision in (1, 0):
+            fragments = [(label + ("N/A" if value is None else f"{value:.{precision}f}"), color)
+                         for label, value, color in zip(("CPU", " GPU", " ANE", " Other"), readings, colors)]
+            fragments[-1] = (fragments[-1][0] + "W", 6)
+            if sum(len(text) for text, color in fragments) <= width:
+                return fragments
     return fragments
 
 
@@ -1448,8 +1459,8 @@ def screen(stdscr, sampler, args):
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
             headline = power_heading(snapshot, observed_peak, right - 4)
             power(1, headline, True, tint=2)
-            colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4), right - 4)
-            colored_text(ram_top + 3, left + 4, system_power_fragments(snapshot, breakdown, right - 4), right - 4)
+            colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4, breakdown["other"]), right - 4)
+            colored_text(ram_top + 3, left + 4, system_power_fragments(snapshot, right - 4), right - 4)
             components = [(value, color) for name, value, color in breakdown["parts"]]
             meter(ram_top + 4, left + 4, right - 14, components, None, total=ceiling,
                   suffix=" " + breakdown["scope"])
