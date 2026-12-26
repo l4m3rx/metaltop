@@ -948,8 +948,11 @@ class DashboardTests(unittest.TestCase):
                     with patch.object(app.curses, "curs_set"), patch.object(app.curses, "has_colors", return_value=False):
                         app.screen(terminal, SimpleNamespace(collector=collector, snapshot=snapshot, error=None), app.arguments(["--demo"]))
                     left = (width - 3) // 2
-                    chip = "".join(terminal.lines[14][left + 2:])
-                    total = "".join(terminal.lines[15][left + 2:])
+                    right = width - left - 3
+                    history_width = (right - 5) // 2
+                    total_col = left + 5 + history_width
+                    chip = "".join(terminal.lines[14][left + 4:total_col - 1])
+                    total = "".join(terminal.lines[14][total_col:width - 3])
                     self.assertIn("Chip", chip)
                     self.assertIn("Total", total)
                     if system is None:
@@ -959,11 +962,10 @@ class DashboardTests(unittest.TestCase):
                         self.assertNotIn("N/A", total)
                         self.assertIn("130W", "".join(terminal.lines[9][left + 2:]))
                         self.assertIn("Other", "".join(terminal.lines[12][left + 2:]))
-                    positions = []
-                    for row in (14, 15):
-                        positions.append(min(col for y, col, text, attr in terminal.calls
-                                             if y == row and col > left + 6 and text in "·▁▂▃▄▅▆▇█"))
-                    self.assertEqual(positions[0], positions[1])
+                    self.assertTrue(chip.startswith("Chip "))
+                    self.assertTrue(total.startswith("Total "))
+                    self.assertNotIn("N/A", chip)
+                    self.assertNotIn("0-", "".join(terminal.lines[9]))
 
     def test_large_core_count_uses_wide_layout_without_losing_cores(self):
         collector = app.DemoCollector(per_core=True)
@@ -1012,8 +1014,9 @@ class DashboardTests(unittest.TestCase):
                 self.assertIn("Peak", heading)
             memory, pressure_title = app.memory_heading(snapshot, width)
             self.assertLessEqual(len(memory), width)
-            self.assertIn("Avg20.0G", memory)
-            self.assertIn("Peak20.0G", memory)
+            self.assertIn("Avg 20.0G", memory)
+            self.assertIn("Peak 20.0G", memory)
+            self.assertNotIn("USED", memory)
             power = app.power_heading(snapshot, 30, width)
             self.assertLessEqual(len(power), width)
             self.assertLess(power.index("[Peak"), power.index("0.000Wh"))
@@ -1161,11 +1164,11 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(len(swap_cells), expected_width)
                 filled = round(expected_width * swap_used / swap_total) if swap_total else 0
                 self.assertEqual(swap_cells.count("█"), filled)
-                self.assertIn("0-40W fixed" if height == 40 else "auto", output)
+                self.assertIn("40W fixed" if height == 40 else "auto", output)
                 self.assertNotIn("+/-", output)
                 self.assertIn("Avg", "".join(terminal.lines[10][:left]))
                 self.assertIn("Peak", "".join(terminal.lines[10][:left]))
-                io_top = 9 + max(8, 5 + len(detail_lines) + len(swap_below))
+                io_top = 9 + max(7, 5 + len(detail_lines) + len(swap_below))
                 details_rendered = " ".join("".join(terminal.lines[row][:left]) for row in range(12, swap_row))
                 for label in ("Wired", "Cache", "Comp", "1.20"):
                     self.assertIn(label, details_rendered)

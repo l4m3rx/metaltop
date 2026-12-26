@@ -1031,9 +1031,9 @@ def utilization_heading(value, average, peak, width, label):
 def memory_heading(snapshot, width):
     def amount(value):
         return "N/A" if value is None else f"{value / GIB:.1f}G"
-    stats = f"Avg{amount(snapshot.memory_average)} Peak{amount(snapshot.memory_peak)}"
-    full = f"{snapshot.used / GIB:.1f} / {snapshot.total / GIB:.1f} GiB USED | Pressure {snapshot.pressure.upper()} | {stats}"
-    compact = f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G USED | Pressure {snapshot.pressure.upper()} | {stats}"
+    stats = f"Avg {amount(snapshot.memory_average)} Peak {amount(snapshot.memory_peak)}"
+    full = f"{snapshot.used / GIB:.1f} / {snapshot.total / GIB:.2f} GiB | Pressure {snapshot.pressure.upper()} | {stats}"
+    compact = f"{snapshot.used / GIB:.1f}/{snapshot.total / GIB:g}G | Pressure {snapshot.pressure.upper()} | {stats}"
     for candidate in (full, compact):
         if len(candidate) <= width:
             return candidate, False
@@ -1352,7 +1352,7 @@ def screen(stdscr, sampler, args):
             details = memory_details(snapshot, left - 4)
             swap_width, swap_percent, swap_suffix, swap_below = swap_layout(snapshot, left - 4)
             swap_row = ram_top + 3 + len(details)
-            ram_height = max(8, 5 + len(details) + len(swap_below))
+            ram_height = max(7, 5 + len(details) + len(swap_below))
             io_top = ram_top + ram_height
             if height < io_top + 5:
                 put(2, f"Resize terminal to at least {io_top + 5} rows. 1: total CPU view")
@@ -1417,9 +1417,9 @@ def screen(stdscr, sampler, args):
             bar_total = sum(value for name, value, color in parts) if all(value is not None for name, value, color in parts) else None
             ceiling = power_ceiling(list(history["power"]) + list(history["system_power"]) + [bar_total], args.max_power)
             scale_mode = "fixed" if args.max_power is not None else "auto"
-            power_title = f"POWER / BREAKDOWN | 0-{ceiling:g}W {scale_mode}"
+            power_title = f"POWER / BREAKDOWN | {ceiling:g}W {scale_mode}"
             if len(power_title) > right - 6:
-                power_title = f"POWER 0-{ceiling:g}W {scale_mode}"
+                power_title = f"POWER {ceiling:g}W {scale_mode}"
             power = panel(ram_top, left + 2, right, power_title, 5, panel_height=ram_height)
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
             headline = power_heading(snapshot, observed_peak, right - 4)
@@ -1429,11 +1429,14 @@ def screen(stdscr, sampler, args):
             components = [(value, color) for name, value, color in breakdown["parts"]]
             meter(ram_top + 4, left + 4, right - 14, components, None, total=ceiling,
                   suffix=" " + breakdown["scope"])
-            for row, name, label, tint, value in ((ram_top + 5, "power", "Chip  ", 1, snapshot.combined_watts),
-                                                   (ram_top + 6, "system_power", "Total ", 6, snapshot.system_watts)):
-                trend(row, left + 4, name, right - 4, ceiling, label, tint=tint, fill=True)
+            history_width = (right - 5) // 2
+            for col, size, name, label, tint, value in (
+                    (left + 4, history_width, "power", "Chip ", 1, snapshot.combined_watts),
+                    (left + 5 + history_width, right - 5 - history_width,
+                     "system_power", "Total ", 6, snapshot.system_watts)):
+                trend(ram_top + 5, col, name, size, ceiling, label, tint=tint, fill=True)
                 if value is None:
-                    put(row, "N/A", 7, col=left + right - 3)
+                    put(ram_top + 5, "N/A", 7, col=col + size - 3)
 
             # Keep sampler failures visible without replacing the memory status.
             if snapshot.gpu_percent is None or snapshot.combined_watts is None:
@@ -1447,7 +1450,7 @@ def screen(stdscr, sampler, args):
             def io_panel(col, size, title, incoming, outgoing, first_label, second_label, status):
                 ceiling = max(1024 ** 2, max((value for name in (incoming, outgoing) for value in history[name]
                                              if value is not None), default=0))
-                panel(io_top, col, size, f"{title} 0-{ceiling / 1024 ** 2:.1f} MiB/s", 1,
+                panel(io_top, col, size, f"{title} {ceiling / 1024 ** 2:.1f} MiB/s", 1,
                       panel_height=5 if expanded else 4)
                 first, second = history[incoming][-1], history[outgoing][-1]
                 if first is None or second is None:
