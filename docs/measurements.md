@@ -46,7 +46,7 @@ Apple's [M2 Mac mini consumption test](https://support.apple.com/en-ie/103253) l
 - RAM: green application memory, gold wired memory, rose compressed memory.
 - Swap: rose; graph length is allocated swap relative to physical RAM, capped at the available width. Fill and percentage are used swap relative to allocated swap. Both are recalculated from each snapshot.
 - Power: green CPU, violet GPU, rose Neural Engine; the meter and history share the displayed watt range.
-- Disk and network: separate green read/receive and red write/send traces. Each panel has its own shared positive range based on the latest 60 samples, with a minimum 1 MiB/s ceiling.
+- Disk and network: separate green read/receive and red write/send traces. Each panel has its own shared positive range based on the latest 60 samples, with a minimum 1 MiB/s ceiling. The 60-sample histories scale across the full available graph width; narrow views retain each bucket's peak. Muted dots mark history that has not been collected or is unavailable.
 
 The palette avoids cyan, including its basic-color fallback. Unicode has an ASCII fallback, and terminals without color remain usable. On narrow screens G means GiB and M/s means MiB/s. Wired/cache/compressed memory sits above swap; used/allocated swap and Swap In/Out rates sit together below the graph, wrapping when necessary. Swap sizes use at most two decimal places; only the percentage remains alongside the graph.
 

@@ -163,6 +163,19 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(snapshot["network_capacity_rate"], 312_500_000)
         self.assertAlmostEqual(snapshot["processes"][0]["io_percent"], 10)
 
+    def test_history_fills_width_without_dropping_peaks_or_inventing_samples(self):
+        for width in (1, 16, 60, 80, 160):
+            with self.subTest(width=width):
+                values = app.fit_history([5] * 30 + [100] + [10] * 29, width)
+                self.assertEqual(len(values), width)
+                self.assertIn(100, values)
+                if width > 1:
+                    self.assertEqual(values[0], 5)
+                    self.assertEqual(values[-1], 10)
+        self.assertEqual(app.fit_history([42], 120), [None] * 118 + [42, 42])
+        self.assertEqual(app.fit_history([], 20), [None] * 20)
+        self.assertEqual(app.fit_history([1], 0), [])
+
     def test_power_scale_tracks_new_loads_and_forgets_expired_peaks(self):
         history = app.deque([3], maxlen=60)
         self.assertEqual(app.power_ceiling(history), 10)
@@ -766,6 +779,14 @@ class DashboardTests(unittest.TestCase):
                                              if row == graph_row and start <= col < end and text in "▁▂▃▄▅▆▇█")
                                          for graph_row in (io_top + 2, io_top + 3)]
                         self.assertEqual(graph_columns[0], graph_columns[1])
+                    # Even a single sample draws the whole plot, with muted
+                    # placeholders at the start and the newest sample at its end.
+                    for graph_row in ((io_top + 2, io_top + 3) if expanded else (io_top + 2,)):
+                        trace_columns = {col for row, col, text, attr in terminal.calls
+                                         if row == graph_row and start <= col < end and text in "·▁▂▃▄▅▆▇█"}
+                        self.assertIn(end - 1, trace_columns)
+                        self.assertGreater(len(trace_columns), 1)
+
                 if expanded:
                     self.assertNotIn("GPU%", output)
                     for label in ("IO M/s", "Net%", "Foot GiB"):

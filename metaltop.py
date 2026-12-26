@@ -757,6 +757,21 @@ def sparkline(values, width, ceiling=100, unicode=True):
                    for value in list(values)[-width:])
 
 
+def fit_history(values, width, window=60):
+    """Fit a fixed sample window to terminal cells, keeping peaks when narrow."""
+    if width <= 0:
+        return []
+    samples = list(values)[-window:]
+    samples = [None] * (window - len(samples)) + samples
+    fitted = []
+    for index in range(width):
+        start = index * window // width
+        end = max(start + 1, (index + 1) * window // width)
+        known = [value for value in samples[start:end] if value is not None]
+        fitted.append(max(known) if known else None)
+    return fitted
+
+
 def power_ceiling(values, maximum=None):
     """Use an explicit known limit, or recent measured power with headroom."""
     if maximum is not None:
@@ -907,15 +922,16 @@ def screen(stdscr, sampler, args):
             put(row, suffix if suffix is not None else f" {percent(value):>6}", 8,
                 True, col=col + size + 2)
 
-        def trend(row, col, name, size, ceiling=100, label="Trend ", tint=None):
+        def trend(row, col, name, size, ceiling=100, label="Trend ", tint=None, fill=False):
             put(row, label, 7, col=col)
-            values = list(history[name])[-max(1, size - len(label)):]
+            plot_width = max(1, size - len(label))
+            values = fit_history(history[name], plot_width) if fill else list(history[name])[-plot_width:]
             for index, value in enumerate(values):
-                glyph = sparkline([value], 1, ceiling, unicode)
+                glyph = ("·" if unicode else ".") if fill and value is None else sparkline([value], 1, ceiling, unicode)
                 color = (tint if value is not None and tint is not None else
                          (gpu_color if name == "gpu" else load_color)(
                              None if value is None else value / max(ceiling, .001) * 100))
-                put(row, glyph, color, True, col=col + len(label) + index)
+                put(row, glyph, color, value is not None, col=col + len(label) + index, dim=value is None)
 
         put(0, f" METALTOP  /  {sampler.collector.chip}", 1, True)
         snapshot = sampler.snapshot
@@ -1054,12 +1070,12 @@ def screen(stdscr, sampler, args):
                                                          (f" / {second_label} {second / 1024 ** 2:.1f}", 4)], size - 4)
                 if expanded:
                     label_width = max(len(first_label), len(second_label))
-                    trend(io_top + 2, col + 2, incoming, size - 4, ceiling, f"{first_label:<{label_width}} ", tint=2)
-                    trend(io_top + 3, col + 2, outgoing, size - 4, ceiling, f"{second_label:<{label_width}} ", tint=4)
+                    trend(io_top + 2, col + 2, incoming, size - 4, ceiling, f"{first_label:<{label_width}} ", tint=2, fill=True)
+                    trend(io_top + 3, col + 2, outgoing, size - 4, ceiling, f"{second_label:<{label_width}} ", tint=4, fill=True)
                 else:
                     half = (size - 4) // 2
-                    trend(io_top + 2, col + 2, incoming, half, ceiling, first_label[0] + " ", tint=2)
-                    trend(io_top + 2, col + 2 + half, outgoing, size - 4 - half, ceiling, second_label[0] + " ", tint=4)
+                    trend(io_top + 2, col + 2, incoming, half, ceiling, first_label[0] + " ", tint=2, fill=True)
+                    trend(io_top + 2, col + 2 + half, outgoing, size - 4 - half, ceiling, second_label[0] + " ", tint=4, fill=True)
 
             io_panel(0, left, "DISK I/O", "read", "write", "Read", "Write", snapshot.disk_status)
             io_panel(left + 2, right, "NET I/O", "receive", "send", "Recv", "Send", snapshot.network_status)
