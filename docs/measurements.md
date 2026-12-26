@@ -48,7 +48,7 @@ Apple's [M2 Mac mini consumption test](https://support.apple.com/en-ie/103253) l
 
 ## Graph colors and scales
 
-- CPU: green user time, red system time, muted idle cells. CPU and GPU history use a 0–100% range.
+- CPU: green user time, red system time, muted idle cells. CPU and GPU histograms use a 0–100% range and scale the latest 60 samples across the full available graph width. Muted dots mark samples not yet collected.
 - GPU: green below 65% active residency, red at 65% and above.
 - RAM: green application memory, gold wired memory, rose compressed memory.
 - Swap: rose; graph length is allocated swap relative to physical RAM, capped at the available width. Fill and percentage are used swap relative to allocated swap. Both are recalculated from each snapshot.

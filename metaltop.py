@@ -1271,12 +1271,12 @@ def screen(stdscr, sampler, args):
 
         def panel(row, col, size, title, color, panel_height=7):
             tl, tr, bl, br, horizontal, vertical = ("╭", "╮", "╰", "╯", "─", "│") if unicode else ("+", "+", "+", "+", "-", "|")
-            put(row, tl + horizontal * (size - 2) + tr, color, col=col)
-            put(row, f" {title} ", color, True, col + 2, size - 4)
+            put(row, tl + horizontal * (size - 2) + tr, 1, col=col)
+            put(row, f" {title} ", 1, True, col + 2, size - 4)
             for y in range(row + 1, row + panel_height - 1):
-                put(y, vertical, color, col=col)
-                put(y, vertical, color, col=col + size - 1)
-            put(row + panel_height - 1, bl + horizontal * (size - 2) + br, color, col=col)
+                put(y, vertical, 1, col=col)
+                put(y, vertical, 1, col=col + size - 1)
+            put(row + panel_height - 1, bl + horizontal * (size - 2) + br, 1, col=col)
 
             def content(line, text, bold=False, tint=None):
                 put(row + line, text, color if tint is None else tint, bold, col + 2, size - 4)
@@ -1305,7 +1305,7 @@ def screen(stdscr, sampler, args):
             put(row, suffix if suffix is not None else f" {percent(value):>6}", 8,
                 True, col=col + size + 2)
 
-        def trend(row, col, name, size, ceiling=100, label="Trend ", tint=None, fill=False):
+        def trend(row, col, name, size, ceiling=100, label="Histogram ", tint=None, fill=False):
             put(row, label, 7, col=col)
             plot_width = max(1, size - len(label))
             values = fit_history(history[name], plot_width) if fill else list(history[name])[-plot_width:]
@@ -1343,7 +1343,6 @@ def screen(stdscr, sampler, args):
             left = (width - 3) // 2
             right = width - 3 - left
             pressure_color = {"normal": 2, "warning": 3, "critical": 4}.get(snapshot.pressure, 3)
-            graph_width = max(6, min(left, right) - 12)
 
             core_columns, cell_width, available_core_rows = core_layout(len(snapshot.cpu_cores), left - 4)
             core_rows = available_core_rows if show_per_core else 0
@@ -1379,19 +1378,22 @@ def screen(stdscr, sampler, args):
                     value = "N/A" if core["cpu_percent"] is None else f"{core['cpu_percent']:.0f}%"
                     put(row, f"{value:>4} ", 8, col=col + cell_width - 5)
             else:
-                colored_text(6, 2, [(f"User {percent(snapshot.cpu_user)}", 2),
-                                    (f"  System {percent(snapshot.cpu_system)}", 4)], left - 4)
+                cpu_details = [(f"User {percent(snapshot.cpu_user)}", 2),
+                               (f"  System {percent(snapshot.cpu_system)}", 4)]
+                details_width = sum(len(text) for text, color in cpu_details)
+                colored_text(6, 2 + max(0, (left - 4 - details_width) // 2), cpu_details, left - 4)
                 if show_per_core:
                     cpu(4, "Per-core counters unavailable", tint=3)
                 else:
-                    trend(7, 2, "cpu", graph_width + 6)
+                    trend(7, 2, "cpu", left - 4, fill=True)
 
             gpu = panel(3, left + 2, right, "GPU", 1, panel_height=6)
-            gpu(1, utilization_heading(snapshot.gpu_percent, snapshot.gpu_average, snapshot.gpu_peak, right - 4, "ACTIVE"), True)
+            gpu(1, utilization_heading(snapshot.gpu_percent, snapshot.gpu_average, snapshot.gpu_peak, right - 4, "ACTIVE"), True, tint=2)
             meter(5, left + 4, right - 14, [(snapshot.gpu_percent, 2)], snapshot.gpu_percent, gradient=gpu_color)
             frequency = "N/A" if snapshot.gpu_mhz is None else f"{snapshot.gpu_mhz:.0f} MHz"
-            gpu(3, f"Frequency {frequency}", tint=0)
-            trend(7, left + 4, "gpu", graph_width + 6)
+            frequency_text = f"Frequency {frequency}"
+            put(6, frequency_text, col=left + 4 + max(0, (right - 4 - len(frequency_text)) // 2), limit=right - 4)
+            trend(7, left + 4, "gpu", right - 4, fill=True)
 
             heading, pressure_in_title = memory_heading(snapshot, left - 4)
             ram_title = "RAM / UNIFIED" + (f" | Pressure {snapshot.pressure.upper()}" if pressure_in_title else "")
@@ -1423,7 +1425,7 @@ def screen(stdscr, sampler, args):
             power = panel(ram_top, left + 2, right, power_title, 5, panel_height=ram_height)
             observed_peak = max((value for value in history["power"] if value is not None), default=None)
             headline = power_heading(snapshot, observed_peak, right - 4)
-            power(1, headline, True)
+            power(1, headline, True, tint=2)
             colored_text(ram_top + 2, left + 4, component_power_fragments(snapshot, right - 4), right - 4)
             colored_text(ram_top + 3, left + 4, system_power_fragments(snapshot, breakdown, right - 4), right - 4)
             components = [(value, color) for name, value, color in breakdown["parts"]]

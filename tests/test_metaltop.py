@@ -933,7 +933,12 @@ class DashboardTests(unittest.TestCase):
                         self.assertIn("22.50W", system.replace(" ", ""))
                         self.assertIn("Other", system)
                     for start, end in ((0, left), (left + 2, width - 1)):
-                        self.assertIn("Trend", "".join(terminal.lines[7][start:end]))
+                        history = "".join(terminal.lines[7][start + 2:end - 2])
+                        self.assertTrue(history.startswith("Histogram "))
+                        self.assertTrue(all(char in "·▁▂▃▄▅▆▇█" for char in history[len("Histogram "):]))
+                        details = "".join(terminal.lines[6][start + 2:end - 2])
+                        self.assertLessEqual(abs(len(details) - len(details.lstrip()) -
+                                                 (len(details) - len(details.rstrip()))), 1)
                         self.assertIn("╰", "".join(terminal.lines[8][start:end]))
 
     def test_power_histories_are_aligned_and_total_is_not_a_chip_fallback(self):
